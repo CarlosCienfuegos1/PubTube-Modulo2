@@ -437,19 +437,7 @@ class TestMiddlewareIntegracionReentrega:
 
         wrapped = make_idempotent_middleware(consumer_id, handler_intermitente)
 
-<<<<<<< HEAD
         envelope = _make_envelope(event_id, {"contentId": "video_retry"})
-=======
-        envelope = EventEnvelope(
-            id=event_id,
-            type="m1.video.uploaded",
-            version=1,
-            timestamp="2026-01-01T00:00:00Z",
-            correlationId="550e8400-e29b-41d4-a716-446655440032",
-            source="module-1",
-            payload={"contentId": "video_retry"},
-        )
->>>>>>> 6fcc4c3dec5835bb87a8bf640219c271f048e512
         body = envelope.serialize().encode("utf-8")
 
         # ── Entrega 1: falla ──
@@ -496,19 +484,7 @@ class TestMiddlewareIntegracionReentrega:
             raise RuntimeError("Error persistente")
 
         wrapped = make_idempotent_middleware(consumer_id, handler_roto)
-<<<<<<< HEAD
         envelope = _make_envelope(event_id, {"contentId": "video_dlq"})
-=======
-        envelope = EventEnvelope(
-            id=event_id,
-            type="m1.video.uploaded",
-            version=1,
-            timestamp="2026-01-01T00:00:00Z",
-            correlationId="550e8400-e29b-41d4-a716-446655440033",
-            source="module-1",
-            payload={"contentId": "video_dlq"},
-        )
->>>>>>> 6fcc4c3dec5835bb87a8bf640219c271f048e512
         body = envelope.serialize().encode("utf-8")
 
         channel = MagicMock()
@@ -539,19 +515,7 @@ class TestMiddlewareIntegracionReentrega:
                 ejecuciones.append(envelope.id)
 
         wrapped = make_idempotent_middleware(consumer_id, handler_lento)
-<<<<<<< HEAD
         envelope = _make_envelope(event_id, {"contentId": "video_conc"})
-=======
-        envelope = EventEnvelope(
-            id=event_id,
-            type="m1.video.uploaded",
-            version=1,
-            timestamp="2026-01-01T00:00:00Z",
-            correlationId="550e8400-e29b-41d4-a716-446655440034",
-            source="module-1",
-            payload={"contentId": "video_conc"},
-        )
->>>>>>> 6fcc4c3dec5835bb87a8bf640219c271f048e512
 
         barrier = threading.Barrier(N)
 
@@ -587,19 +551,7 @@ class TestMiddlewareIntegracionReentrega:
                 raise RuntimeError("Fallo del primer hilo")
 
         wrapped = make_idempotent_middleware(consumer_id, handler_falla_primero)
-<<<<<<< HEAD
         envelope = _make_envelope(event_id, {"contentId": "video_conc_fail"})
-=======
-        envelope = EventEnvelope(
-            id=event_id,
-            type="m1.video.uploaded",
-            version=1,
-            timestamp="2026-01-01T00:00:00Z",
-            correlationId="550e8400-e29b-41d4-a716-446655440035",
-            source="module-1",
-            payload={"contentId": "video_conc_fail"},
-        )
->>>>>>> 6fcc4c3dec5835bb87a8bf640219c271f048e512
 
         barrier = threading.Barrier(2)
 

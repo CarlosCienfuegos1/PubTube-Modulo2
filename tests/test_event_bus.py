@@ -413,19 +413,11 @@ class TestSubscribeEvents:
         mock_bc.return_value = mock_conn
 
         evento = EventEnvelope(
-<<<<<<< HEAD
             id="550e8400-e29b-41d4-a716-446655440032",
             type="m1.video.uploaded",
             version=1,
             timestamp="2026-01-01T00:00:00Z",
             correlationId="550e8400-e29b-41d4-a716-446655440033",
-=======
-            id="550e8400-e29b-41d4-a716-446655440010",
-            type="m1.video.uploaded",
-            version=1,
-            timestamp="2026-01-01T00:00:00Z",
-            correlationId="550e8400-e29b-41d4-a716-446655440011",
->>>>>>> 6fcc4c3dec5835bb87a8bf640219c271f048e512
             source="module-1",
             payload={"contentId": "vid_retry"},
         )
