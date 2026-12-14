@@ -40,13 +40,17 @@ Uso recomendado — middleware automático en subscribe_events (US-B4b):
         idempotent=True,  # activa el middleware (True por defecto)
     )
 """
+from contextlib import contextmanager
 import functools
 import inspect
 import logging
-from typing import Callable
+from typing import Callable, Generator, Optional
 
+import pika
 import psycopg
 import psycopg.errors
+
+from reliability import route_failed_message
 
 logger = logging.getLogger(__name__)
 
@@ -158,23 +162,94 @@ def try_register_event(consumer_id: str, event_id: str) -> bool:
         return False
 
 
+@contextmanager
+def claim_event(consumer_id: str, event_id: str) -> Generator[bool, None, None]:
+    """
+    Context manager transaccional que reclama atomicamente el par
+    (event_id, consumer_id) y solo hace COMMIT tras el exito del bloque.
+
+    Flujo transaccional:
+      1. Ejecuta `INSERT INTO processed_events ... ON CONFLICT DO NOTHING`
+         sin hacer COMMIT todavia, adquiriendo el lock de fila en PostgreSQL
+         sobre la clave primaria (event_id, consumer_id).
+      2. Si `rowcount == 0` (o `UniqueViolation`), el evento ya fue confirmado:
+         hace rollback limpio y cede `False` (duplicado).
+      3. Si `rowcount > 0`, cede `True` manteniendo la transaccion abierta
+         mientras se ejecuta el handler de negocio:
+           - Si otro worker intenta procesar el mismo evento en paralelo,
+             PostgreSQL lo serializa esperando el COMMIT o ROLLBACK.
+           - Si el handler termina sin errores -> `conn.commit()`, marcando
+             el evento como procesado DESPUES del exito.
+           - Si el handler lanza una excepcion -> `conn.rollback()`, dejando
+             `processed_events` intacta para que el reintento (o replay de DLQ)
+             pueda procesar el evento sin perderlo.
+
+    Args:
+        consumer_id: Identificador del consumidor/cola (ej. "q.m4.experience").
+        event_id:    Identificador unico del evento.
+
+    Yields:
+        True si el evento fue reclamado y debe procesarse; False si es duplicado.
+
+    Raises:
+        ValueError: si consumer_id o event_id son vacios.
+        psycopg.OperationalError: si no se puede conectar a PostgreSQL.
+    """
+    if not consumer_id or not event_id:
+        raise ValueError("consumer_id y event_id no pueden ser vacios.")
+
+    with _get_connection() as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_INSERT_SQL, (event_id, consumer_id))
+                is_new = cur.rowcount > 0
+        except psycopg.errors.UniqueViolation:
+            conn.rollback()
+            logger.debug(
+                "[idempotency] UniqueViolation capturada para "
+                "event_id=%s consumer_id=%s — descartando duplicado.",
+                event_id, consumer_id,
+            )
+            is_new = False
+
+        if not is_new:
+            conn.rollback()
+            yield False
+            return
+
+        try:
+            yield True
+        except Exception:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+
+
 # ─── Middleware de idempotencia (US-B4b) ─────────────────────────────────────
 
 def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callable:
     """
-    Envuelve un handler de negocio con el flujo de decision de idempotencia.
+    Envuelve un handler de negocio con el flujo transaccional de idempotencia
+    y enrutamiento de fallos hacia reintentos/DLQ (US-B3 + US-B4b).
 
     Esta es la funcion central del middleware transparente. Es invocada
     internamente por `subscribe_events` cuando `idempotent=True` (el valor
     por defecto). El handler de negocio recibe SOLO el envelope; el SDK se
-    ocupa del ACK/NACK y de consultar la capa de persistencia.
+    ocupa del ACK, la persistencia transaccional y los reintentos/DLQ.
 
     Flujo de decision para cada mensaje recibido:
         1. Extraer el event_id del EventEnvelope.
-        2. Consultar atomicamente la capa de persistencia (try_register_event).
-        3. Si el evento es DUPLICADO: enviar ACK inmediato y no ejecutar el handler.
-        4. Si el evento es NUEVO: ejecutar el handler, y solo si tiene exito, ACK.
-           Si el handler lanza una excepcion, enviar NACK sin requeue.
+        2. Reclamar atomicamente (event_id, consumer_id) dentro de una
+           transaccion abierta (`claim_event`).
+        3. Si el evento es DUPLICADO: enviar ACK inmediato y omitir el handler.
+        4. Si el evento es NUEVO:
+           - Ejecutar el handler mientras la transaccion permanece abierta.
+           - Si el handler tiene exito: hacer COMMIT en `processed_events` y
+             luego enviar ACK al broker.
+           - Si el handler falla: hacer ROLLBACK en `processed_events` (el
+             evento NO queda marcado como procesado) y delegar el fallo a
+             `route_failed_message` (reintentos con backoff / DLQ de US-B3).
 
     Args:
         consumer_id: Identificador unico del consumidor/cola,
@@ -184,8 +259,9 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
                      No necesita conocer nada de RabbitMQ.
 
     Returns:
-        Un callable interno con firma (envelope, channel, method) listo para
-        ser usado como callback de `subscribe_events`.
+        Un callable interno con firma
+        `(envelope, channel, method, properties=None, body=None)` listo para
+        ser usado como callback de `subscribe_events` o de forma independiente.
 
     Raises:
         ValueError: si consumer_id es vacio.
@@ -202,63 +278,78 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
         n_params = 1
 
     @functools.wraps(handler_fn)
-    def _middleware(envelope, channel, method) -> None:
+    def _middleware(
+        envelope,
+        channel,
+        method,
+        properties=None,
+        body: Optional[bytes] = None,
+    ) -> None:
         """
-        Wrapper interno del middleware: recibe los tres argumentos de bajo nivel
+        Wrapper interno del middleware: recibe los argumentos de bajo nivel
         de pika pero expone la firma requerida al handler de negocio.
         """
         event_id: str = str(envelope.id)
 
-        # ── Paso 1: Consulta atomica a la capa de persistencia ────────────────
-        # try_register_event intenta insertar (event_id, consumer_id) en BD.
-        # Retorna True si era nuevo (insertado), False si ya existia (duplicado).
-        is_new = try_register_event(consumer_id, event_id)
-
-        if not is_new:
-            # ── Ruta DUPLICADO ────────────────────────────────────────────────
-            # El evento ya fue procesado anteriormente por este consumidor.
-            # Omitimos la logica de negocio y enviamos ACK inmediato para
-            # que RabbitMQ elimine el mensaje de la cola sin reencolar.
-            logger.info(
-                "[idempotency] Evento duplicado detectado — omitiendo handler. "
-                "event_id=%s consumer_id=%s",
-                event_id, consumer_id,
-            )
-            channel.basic_ack(delivery_tag=method.delivery_tag)
-            return
-
-        # ── Ruta NUEVO ────────────────────────────────────────────────────────
-        # El evento es nuevo para este consumidor. Ejecutamos la logica de
-        # negocio. Si el handler lanza una excepcion, enviamos NACK sin
-        # requeue para evitar un loop infinito de reintentos.
         try:
-            logger.info(
-                "[idempotency] Evento nuevo — ejecutando handler. "
-                "event_id=%s consumer_id=%s handler=%s",
-                event_id, consumer_id, handler_fn.__name__,
-            )
-            if n_params == 1:
-                handler_fn(envelope)
-            elif n_params == 2:
-                handler_fn(envelope, channel)
-            else:
-                handler_fn(envelope, channel, method)
-
-            # ── ACK solo tras exito del handler ───────────────────────────────
-            channel.basic_ack(delivery_tag=method.delivery_tag)
+            # ── Paso 1: Reclamo transaccional en PostgreSQL ───────────────────
+            # La insercion solo se confirma (COMMIT) si el handler finaliza sin
+            # errores. Si el handler falla, se hace ROLLBACK automatico.
+            with claim_event(consumer_id, event_id) as is_new:
+                if not is_new:
+                    # ── Ruta DUPLICADO ────────────────────────────────────────
+                    logger.info(
+                        "[idempotency] Evento duplicado detectado — omitiendo handler. "
+                        "event_id=%s consumer_id=%s",
+                        event_id, consumer_id,
+                    )
+                else:
+                    # ── Ruta NUEVO ────────────────────────────────────────────
+                    logger.info(
+                        "[idempotency] Evento nuevo — ejecutando handler. "
+                        "event_id=%s consumer_id=%s handler=%s",
+                        event_id, consumer_id, handler_fn.__name__,
+                    )
+                    if n_params == 1:
+                        handler_fn(envelope)
+                    elif n_params == 2:
+                        handler_fn(envelope, channel)
+                    else:
+                        handler_fn(envelope, channel, method)
 
         except Exception as exc:
-            # El handler de negocio fallo. Enviamos NACK sin requeue para
-            # evitar que el mensaje quede atrapado en un loop de error
-            # (el evento ya esta registrado como procesado en la BD).
+            # El handler (o el reclamo de idempotencia) fallo.
+            # Como `claim_event` ya hizo ROLLBACK, el evento NO quedo marcado en
+            # `processed_events` y puede reintentarse o reencolarse desde DLQ.
             logger.error(
                 "[idempotency] Handler '%s' fallo para event_id=%s: %s. "
-                "Enviando NACK sin requeue.",
+                "Enrutando mensaje a reintentos/DLQ (US-B3).",
                 handler_fn.__name__, event_id, exc,
             )
-            channel.basic_nack(
-                delivery_tag=method.delivery_tag, requeue=False
+            msg_body = (
+                body if body is not None else envelope.serialize().encode("utf-8")
             )
+            msg_props = (
+                properties
+                if properties is not None
+                else pika.BasicProperties(
+                    content_type="application/json",
+                    delivery_mode=2,
+                    correlation_id=envelope.correlationId,
+                )
+            )
+            route_failed_message(
+                channel,
+                consumer_id,
+                method,
+                msg_props,
+                msg_body,
+                exc,
+            )
+            return
+
+        # ── ACK al broker tras COMMIT exitoso (o si el evento era duplicado) ──
+        channel.basic_ack(delivery_tag=method.delivery_tag)
 
     return _middleware
 
