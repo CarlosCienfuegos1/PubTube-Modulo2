@@ -444,11 +444,14 @@ class TestMiddlewareIntegracionReentrega:
         wrapped = make_idempotent_middleware(consumer_id, handler_intermitente)
 
         envelope = EventEnvelope(
+            id=event_id,
             type="m1.video.uploaded",
-            correlationId="saga-retry-001",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440032",
+            source="module-1",
             payload={"contentId": "video_retry"},
         )
-        object.__setattr__(envelope, "id", event_id)
         body = envelope.serialize().encode("utf-8")
 
         # ── Entrega 1: falla ──
@@ -496,11 +499,14 @@ class TestMiddlewareIntegracionReentrega:
 
         wrapped = make_idempotent_middleware(consumer_id, handler_roto)
         envelope = EventEnvelope(
+            id=event_id,
             type="m1.video.uploaded",
-            correlationId="saga-dlq-001",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440033",
+            source="module-1",
             payload={"contentId": "video_dlq"},
         )
-        object.__setattr__(envelope, "id", event_id)
         body = envelope.serialize().encode("utf-8")
 
         channel = MagicMock()
@@ -532,11 +538,14 @@ class TestMiddlewareIntegracionReentrega:
 
         wrapped = make_idempotent_middleware(consumer_id, handler_lento)
         envelope = EventEnvelope(
+            id=event_id,
             type="m1.video.uploaded",
-            correlationId="saga-conc-001",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440034",
+            source="module-1",
             payload={"contentId": "video_conc"},
         )
-        object.__setattr__(envelope, "id", event_id)
 
         barrier = threading.Barrier(N)
 
@@ -573,11 +582,14 @@ class TestMiddlewareIntegracionReentrega:
 
         wrapped = make_idempotent_middleware(consumer_id, handler_falla_primero)
         envelope = EventEnvelope(
+            id=event_id,
             type="m1.video.uploaded",
-            correlationId="saga-conc-fail-001",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440035",
+            source="module-1",
             payload={"contentId": "video_conc_fail"},
         )
-        object.__setattr__(envelope, "id", event_id)
 
         barrier = threading.Barrier(2)
 
