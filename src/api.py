@@ -4,8 +4,11 @@ from fastapi import FastAPI, HTTPException, Query
 
 from traceability import get_traceability, get_traceability_by_correlation_id
 
-app = FastAPI(title="PubTube Traceability API")
-
+app = FastAPI(
+    title="PubTube Traceability API",
+    description="API HTTP del Módulo 2 para verificación de salud y consulta de trazabilidad histórica de eventos por correlationId.",
+    version="1.0.0",
+)
 
 EVENT_RESPONSE = {
     "type": "object",
@@ -25,9 +28,9 @@ EVENT_RESPONSE = {
 }
 EVENT_LIST_RESPONSE = {"type": "array", "items": EVENT_RESPONSE}
 
-@app.get("/health")
-@app.get("/api/events/health")
-@app.get("/events/health")
+@app.get("/health", tags=["Health"])
+@app.get("/api/events/health", tags=["Health"])
+@app.get("/events/health", tags=["Health"])
 def health_check():
     return {"status": "ok"}
 
@@ -35,6 +38,8 @@ def health_check():
 
 @app.get(
     "/events",
+    tags=["Traceability"],
+    summary="Consultar todos los eventos, opcionalmente filtrados por correlationId",
     responses={
         200: {"description": "Eventos encontrados.", "content": {"application/json": {"schema": EVENT_LIST_RESPONSE}}},
         500: {"description": "Error interno al consultar el Event Store."},
@@ -52,7 +57,18 @@ def query_events(
 
 
 @app.get(
+    "/api/events/{correlation_id}",
+    tags=["Traceability"],
+    summary="Consultar trazabilidad por correlationId (vía Gateway)",
+    responses={
+        400: {"description": "El correlationId es obligatorio."},
+        404: {"description": "No hay eventos para el correlationId indicado."},
+    },
+)
+@app.get(
     "/events/{correlation_id}",
+    tags=["Traceability"],
+    summary="Consultar trazabilidad por correlationId",
     responses={
         200: {
             "description": "Eventos encontrados.",
