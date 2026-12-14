@@ -382,7 +382,6 @@ class TestSubscribeEvents:
         channel.confirm_delivery.assert_called_once_with()
         channel.basic_ack.assert_called_once_with(delivery_tag=8)
 
-<<<<<<< Updated upstream
     @patch("idempotency.init_idempotency_db")
     @patch("idempotency.claim_event")
     @patch("event_bus.pika.BlockingConnection")
@@ -414,8 +413,12 @@ class TestSubscribeEvents:
         mock_bc.return_value = mock_conn
 
         evento = EventEnvelope(
+            id="550e8400-e29b-41d4-a716-446655440032",
             type="m1.video.uploaded",
-            correlationId="saga-idemp-retry",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440033",
+            source="module-1",
             payload={"contentId": "vid_retry"},
         )
         body_bytes = evento.serialize().encode("utf-8")
@@ -447,7 +450,7 @@ class TestSubscribeEvents:
         assert mock_ch.basic_publish.call_args.kwargs["exchange"] == DLQ_EXCHANGE
         assert mock_ch.basic_publish.call_args.kwargs["body"] == body_bytes
         mock_ch.basic_ack.assert_called_once_with(delivery_tag=15)
-=======
+
     def test_delivery_attempt_suma_muertes_de_cola_principal_y_retry(self):
         properties = MagicMock(headers={"x-death": [
             {"queue": "q.m4.experience", "count": 1},
@@ -456,7 +459,6 @@ class TestSubscribeEvents:
         ]})
 
         assert delivery_attempt(properties, "q.m4.experience") == 4
->>>>>>> Stashed changes
 
     @patch("event_bus.time.sleep")
     @patch("event_bus.pika.BlockingConnection")

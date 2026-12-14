@@ -51,8 +51,6 @@ import psycopg
 import psycopg.errors
 from reliability import route_failed_message
 
-from reliability import route_failed_message
-
 logger = logging.getLogger(__name__)
 
 
@@ -252,7 +250,6 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
 
     Flujo de decision para cada mensaje recibido:
         1. Extraer el event_id del EventEnvelope.
-<<<<<<< Updated upstream
         2. Reclamar atomicamente (event_id, consumer_id) dentro de una
            transaccion abierta (`claim_event`).
         3. Si el evento es DUPLICADO: enviar ACK inmediato y omitir el handler.
@@ -263,12 +260,6 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
            - Si el handler falla: hacer ROLLBACK en `processed_events` (el
              evento NO queda marcado como procesado) y delegar el fallo a
              `route_failed_message` (reintentos con backoff / DLQ de US-B3).
-=======
-        2. Consultar atomicamente la capa de persistencia (try_register_event).
-        3. Si el evento es DUPLICADO: enviar ACK inmediato y no ejecutar el handler.
-        4. Si el evento es NUEVO: ejecutar el handler y, si falla, eliminar
-           el registro provisional y enrutar el mensaje a retry/DLQ.
->>>>>>> Stashed changes
 
     Args:
         consumer_id: Identificador unico del consumidor/cola,
@@ -278,14 +269,9 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
                      No necesita conocer nada de RabbitMQ.
 
     Returns:
-<<<<<<< Updated upstream
         Un callable interno con firma
         `(envelope, channel, method, properties=None, body=None)` listo para
         ser usado como callback de `subscribe_events` o de forma independiente.
-=======
-        Un callable interno con firma (envelope, channel, method, properties,
-        body) listo para ser usado como callback de `subscribe_events`.
->>>>>>> Stashed changes
 
     Raises:
         ValueError: si consumer_id es vacio.
@@ -302,7 +288,6 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
         n_params = 1
 
     @functools.wraps(handler_fn)
-<<<<<<< Updated upstream
     def _middleware(
         envelope,
         channel,
@@ -316,35 +301,6 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
         """
         event_id: str = str(envelope.id)
 
-=======
-    def _middleware(envelope, channel, method, properties=None, body=b"") -> None:
-        """
-        Wrapper interno: el handler de negocio solo recibe su firma declarada.
-        """
-        event_id: str = str(envelope.id)
-
-        # ── Paso 1: Consulta atomica a la capa de persistencia ────────────────
-        # try_register_event intenta insertar (event_id, consumer_id) en BD.
-        # Retorna True si era nuevo (insertado), False si ya existia (duplicado).
-        is_new = try_register_event(consumer_id, event_id)
-
-        if not is_new:
-            # ── Ruta DUPLICADO ────────────────────────────────────────────────
-            # El evento ya fue procesado anteriormente por este consumidor.
-            # Omitimos la logica de negocio y enviamos ACK inmediato para
-            # que RabbitMQ elimine el mensaje de la cola sin reencolar.
-            logger.info(
-                "[idempotency] Evento duplicado detectado — omitiendo handler. "
-                "event_id=%s consumer_id=%s",
-                event_id, consumer_id,
-            )
-            channel.basic_ack(delivery_tag=method.delivery_tag)
-            return
-
-        # ── Ruta NUEVO ────────────────────────────────────────────────────────
-        # El evento es nuevo para este consumidor; el registro se retira si
-        # el handler falla para permitir su reentrega controlada.
->>>>>>> Stashed changes
         try:
             # ── Paso 1: Reclamo transaccional en PostgreSQL ───────────────────
             # La insercion solo se confirma (COMMIT) si el handler finaliza sin
@@ -372,7 +328,6 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
                         handler_fn(envelope, channel, method)
 
         except Exception as exc:
-<<<<<<< Updated upstream
             # El handler (o el reclamo de idempotencia) fallo.
             # Como `claim_event` ya hizo ROLLBACK, el evento NO quedo marcado en
             # `processed_events` y puede reintentarse o reencolarse desde DLQ.
@@ -383,28 +338,6 @@ def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callab
             )
             msg_body = (
                 body if body is not None else envelope.serialize().encode("utf-8")
-=======
-            remove_processed_event(consumer_id, event_id)
-            logger.error(
-                "[idempotency] Handler '%s' falló: correlationId=%s type=%s "
-                "state=%s notificationId=%s event_id=%s consumer_id=%s error=%s",
-                handler_fn.__name__,
-                envelope.correlationId,
-                envelope.type,
-                envelope.payload.get("state"),
-                envelope.payload.get("notificationId"),
-                event_id,
-                consumer_id,
-                exc,
-            )
-            route_failed_message(
-                channel,
-                consumer_id,
-                method,
-                properties,
-                body,
-                exc,
->>>>>>> Stashed changes
             )
             msg_props = (
                 properties

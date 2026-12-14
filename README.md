@@ -73,6 +73,14 @@ Puedes ejecutar la suite completa de pruebas unitarias y de integración (requie
 ```bash
 python -m pytest tests/ -v
 ```
+En Windows, si `python` apunta a otra instalación, usa el intérprete donde
+instalaste las dependencias, por ejemplo:
+```powershell
+py -3.10 -m pytest tests/ -v
+```
+Los tests cargan `.env` si existe; si no, usan los valores locales por defecto
+de `docker-compose.yml`. Las pruebas que necesitan servicios se omiten si no
+están disponibles.
 
 ### 6. Probar el Flujo Completo (Pub/Sub + Event Store)
 Disponemos de scripts para simular el paso de mensajes y su persistencia:
