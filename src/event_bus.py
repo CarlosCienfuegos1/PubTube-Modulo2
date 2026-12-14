@@ -416,8 +416,8 @@ def subscribe_events(
                 )
                 if _middleware_callback is not None:
                     # Opción 2: Middleware transparente gestiona filtrado de duplicados,
-                    # ejecución del handler y ACK/NACK automáticamente.
-                    _middleware_callback(envelope, ch, method)
+                    # persistencia transaccional tras éxito, ACK y reintentos/DLQ (US-B3).
+                    _middleware_callback(envelope, ch, method, properties, body)
                 else:
                     # Modo directo (auto_ack=True o idempotent=False)
                     try:

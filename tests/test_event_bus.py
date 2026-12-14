@@ -350,6 +350,71 @@ class TestSubscribeEvents:
         assert channel.basic_publish.call_args.kwargs["exchange"] == DLQ_EXCHANGE
         channel.basic_ack.assert_called_once_with(delivery_tag=8)
 
+    @patch("idempotency.init_idempotency_db")
+    @patch("idempotency.claim_event")
+    @patch("event_bus.pika.BlockingConnection")
+    def test_fallo_con_idempotencia_enruta_a_retry_preservando_properties_y_body(
+        self, mock_bc, mock_claim, mock_init_db
+    ):
+        """
+        Con idempotent=True (por defecto), un fallo del handler debe propagar
+        properties y body originales hacia route_failed_message (retry/DLQ) y
+        NO quedar perdido tras NACK sin requeue.
+        """
+        from contextlib import contextmanager
+
+        rolled_back = []
+
+        @contextmanager
+        def fake_claim(consumer_id, event_id):
+            try:
+                yield True
+            except Exception:
+                rolled_back.append((consumer_id, event_id))
+                raise
+
+        mock_claim.side_effect = fake_claim
+
+        mock_conn = MagicMock()
+        mock_ch = MagicMock()
+        mock_conn.channel.return_value = mock_ch
+        mock_bc.return_value = mock_conn
+
+        evento = EventEnvelope(
+            type="m1.video.uploaded",
+            correlationId="saga-idemp-retry",
+            payload={"contentId": "vid_retry"},
+        )
+        body_bytes = evento.serialize().encode("utf-8")
+        props = MagicMock(headers={"x-death": [{"queue": "q.m4.experience", "count": 2}]})
+
+        def handler_que_falla(envelope: EventEnvelope) -> None:
+            raise RuntimeError("Error de negocio")
+
+        def fake_start_consuming():
+            callback = mock_ch.basic_consume.call_args.kwargs["on_message_callback"]
+            method_mock = MagicMock(routing_key="m1.video.uploaded", delivery_tag=15)
+            callback(mock_ch, method_mock, props, body_bytes)
+            raise KeyboardInterrupt
+
+        mock_ch.start_consuming.side_effect = fake_start_consuming
+
+        subscribe_events(
+            queue="q.m4.experience",
+            routing_keys=["m1.video.uploaded"],
+            on_event=handler_que_falla,
+            idempotent=True,
+        )
+
+        # Rollback ejecutado (no queda marcado como procesado)
+        assert rolled_back == [("q.m4.experience", evento.id)]
+        # Al venir con x-death count=2, llega a DLQ (confirmando que preservó properties)
+        mock_ch.basic_nack.assert_not_called()
+        mock_ch.basic_publish.assert_called_once()
+        assert mock_ch.basic_publish.call_args.kwargs["exchange"] == DLQ_EXCHANGE
+        assert mock_ch.basic_publish.call_args.kwargs["body"] == body_bytes
+        mock_ch.basic_ack.assert_called_once_with(delivery_tag=15)
+
     @patch("event_bus.time.sleep")
     @patch("event_bus.pika.BlockingConnection")
     def test_reconecta_automaticamente_tras_caida_de_conexion(

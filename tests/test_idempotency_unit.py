@@ -22,7 +22,7 @@ import psycopg
 import psycopg.errors
 import pytest
 
-from idempotency import try_register_event, init_idempotency_db
+from idempotency import claim_event, try_register_event, init_idempotency_db
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -210,3 +210,71 @@ class TestInitIdempotencyDb:
         init_idempotency_db()
 
         mock_conn.commit.assert_called_once()
+
+
+# ─── Tests de claim_event (transaccional) ────────────────────────────────────
+
+class TestClaimEvent:
+    """Verifica el comportamiento transaccional de claim_event()."""
+
+    @patch("idempotency._get_connection")
+    def test_hace_commit_solo_despues_de_exito_del_bloque(self, mock_get_conn):
+        """Mientras el bloque esta activo no hay commit; al salir bien hace commit."""
+        mock_conn, _ = _make_mock_conn(rowcount=1)
+        mock_get_conn.return_value = mock_conn
+
+        with claim_event("q.m4.experience", "evt-tx-1") as is_new:
+            assert is_new is True
+            mock_conn.commit.assert_not_called()
+            mock_conn.rollback.assert_not_called()
+
+        mock_conn.commit.assert_called_once()
+        mock_conn.rollback.assert_not_called()
+
+    @patch("idempotency._get_connection")
+    def test_hace_rollback_si_el_bloque_lanza_excepcion(self, mock_get_conn):
+        """Si el handler falla dentro del bloque, debe hacerse rollback y no commit."""
+        mock_conn, _ = _make_mock_conn(rowcount=1)
+        mock_get_conn.return_value = mock_conn
+
+        with pytest.raises(RuntimeError, match="fallo de negocio"):
+            with claim_event("q.m4.experience", "evt-tx-fail") as is_new:
+                assert is_new is True
+                raise RuntimeError("fallo de negocio")
+
+        mock_conn.rollback.assert_called_once()
+        mock_conn.commit.assert_not_called()
+
+    @patch("idempotency._get_connection")
+    def test_duplicado_cede_false_y_no_hace_commit(self, mock_get_conn):
+        """Cuando rowcount == 0, cede False y revierte sin confirmar escritura."""
+        mock_conn, _ = _make_mock_conn(rowcount=0)
+        mock_get_conn.return_value = mock_conn
+
+        with claim_event("q.m4.experience", "evt-dup") as is_new:
+            assert is_new is False
+
+        mock_conn.rollback.assert_called_once()
+        mock_conn.commit.assert_not_called()
+
+    @patch("idempotency._get_connection")
+    def test_unique_violation_cede_false(self, mock_get_conn):
+        """Ruta defensiva ante UniqueViolation: cede False sin propagar error."""
+        exc = psycopg.errors.UniqueViolation("duplicate key")
+        mock_conn, _ = _make_mock_conn(raise_exc=exc)
+        mock_get_conn.return_value = mock_conn
+
+        with claim_event("q.m4.experience", "evt-uv") as is_new:
+            assert is_new is False
+
+        mock_conn.commit.assert_not_called()
+        assert mock_conn.rollback.call_count >= 1
+
+    def test_lanza_valueerror_con_parametros_vacios(self):
+        """consumer_id o event_id vacios deben lanzar ValueError."""
+        with pytest.raises(ValueError, match="consumer_id"):
+            with claim_event("", "evt-1"):
+                pass
+        with pytest.raises(ValueError, match="event_id"):
+            with claim_event("q.m4.experience", ""):
+                pass
