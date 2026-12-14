@@ -18,6 +18,7 @@ def main() -> None:
     envelope = publish_event(
         routing_key="m1.video.uploaded",
         correlation_id=str(uuid.uuid4()),
+        source="module-1",
         payload={
             "contentId": "video_12345",
             "checksum": "a8f5f167f44f...",

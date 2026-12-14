@@ -9,16 +9,60 @@ sin necesitar un broker levantado, si así lo definen más adelante).
 Correr con:
     pytest tests/test_integration_rabbitmq.py -v
 """
-import uuid
+import json
 import time
+import uuid
+from pathlib import Path
+
 import pika
 import pika.exceptions
 import pytest
 
 from config import RABBITMQ_HOST, RABBITMQ_PORT, RABBITMQ_USER, RABBITMQ_PASS
 from envelope import EventEnvelope
+from saga_orchestrator import SAGA_EVENTS
 
 EXCHANGE_NAME = "pubtube.events"
+
+
+def test_definiciones_incluyen_topologia_de_notificaciones_y_saga():
+    definitions = json.loads(
+        (Path(__file__).resolve().parent.parent / "rabbitmq" / "definitions.json")
+        .read_text(encoding="utf-8")
+    )
+    queues = {queue["name"]: queue for queue in definitions["queues"]}
+    bindings = {
+        (binding["source"], binding["routing_key"], binding["destination"])
+        for binding in definitions["bindings"]
+    }
+
+    notifications = queues["q.m4.notifications"]["arguments"]
+    assert notifications["x-dead-letter-exchange"] == "pubtube.events.retry"
+    assert notifications["x-dead-letter-routing-key"] == "q.m4.notifications"
+    assert queues["q.m4.notifications.retry"]["arguments"]["x-message-ttl"] == 30000
+    assert queues["q.m4.notifications.retry"]["arguments"]["x-dead-letter-exchange"] == ""
+    assert ("pubtube.events", "m2.notify.requested", "q.m4.notifications") in bindings
+    assert (
+        "pubtube.events.retry",
+        "q.m4.notifications",
+        "q.m4.notifications.retry",
+    ) in bindings
+    assert (
+        "pubtube.events.dlq",
+        "q.m4.notifications",
+        "q.m4.notifications.dlq",
+    ) in bindings
+    assert ("pubtube.events", "m2.publish.execute", "q.m3.publish") in bindings
+    assert ("pubtube.events", "m2.publish.rollback", "q.m1.content") in bindings
+    assert ("pubtube.events", "m4.team.notified", "q.m2.saga") in bindings
+    assert ("pubtube.events", "m4.team.notified", "q.m4.experience") not in bindings
+    assert SAGA_EVENTS == [
+        "m3.publish.scheduled",
+        "m3.publish.completed",
+        "m3.publish.failed",
+        "m4.team.notified",
+        "m4.notify.failed",
+    ]
 
 
 def _get_connection():
@@ -66,8 +110,12 @@ def test_publish_y_consume_evento_end_to_end(rabbitmq_channel):
 
     correlation_id = str(uuid.uuid4())
     evento = EventEnvelope(
+        id=str(uuid.uuid4()),
         type="video.uploaded",
+        version=1,
+        timestamp="2026-01-01T00:00:00Z",
         correlationId=correlation_id,
+        source="module-1",
         payload={"contentId": "test_video"}
     )
 

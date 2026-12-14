@@ -11,6 +11,7 @@ from typing import Any
 import pika
 
 from event_bus import _build_connection_params
+from envelope import EventEnvelope
 from reliability import EXCHANGE_NAME, dlq_name
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -32,16 +33,37 @@ def consume_dlq(queue: str, reprocess: bool = False) -> None:
             body.decode("utf-8", errors="replace"),
         )
         if reprocess:
+            headers = getattr(properties, "headers", None) or {}
+            routing_key = headers.get("x-original-routing-key")
+            if not routing_key:
+                try:
+                    routing_key = EventEnvelope.deserialize(
+                        body.decode("utf-8")
+                    ).type
+                except (UnicodeDecodeError, ValueError):
+                    logger.exception(
+                        "No se puede reprocesar un mensaje sin envelope válido en %s",
+                        dead_letter_queue,
+                    )
+                    ch.basic_nack(
+                        delivery_tag=method.delivery_tag,
+                        requeue=True,
+                    )
+                    return
+
             ch.basic_publish(
                 exchange=EXCHANGE_NAME,
-                routing_key=method.routing_key,
+                routing_key=routing_key,
                 body=body,
                 properties=properties,
+                mandatory=True,
             )
             logger.warning("Mensaje reprocesado desde %s", dead_letter_queue)
         ch.basic_ack(delivery_tag=method.delivery_tag)
 
     channel.basic_qos(prefetch_count=1)
+    if reprocess:
+        channel.confirm_delivery()
     channel.basic_consume(queue=dead_letter_queue, on_message_callback=on_message, auto_ack=False)
     logger.info("Inspeccionando %s. Ctrl+C para salir.", dead_letter_queue)
     try:

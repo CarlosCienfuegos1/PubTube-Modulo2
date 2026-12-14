@@ -14,6 +14,8 @@ Casos verificados:
 """
 
 from unittest.mock import MagicMock, patch
+from datetime import datetime, timezone
+import uuid
 import pytest
 
 from envelope import EventEnvelope
@@ -25,6 +27,7 @@ from outbox import (
     get_pending_events,
     mark_as_published,
 )
+from outbox_relay import reconstruct_envelope_from_outbox
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -34,12 +37,15 @@ from typing import Optional
 def _make_envelope(
     event_id: str = "evt-outbox-001",
     event_type: str = "m1.video.uploaded",
-    correlation_id: str = "saga-123",
-    causation_id: str = "evt-parent-000",
+    correlation_id: str = "550e8400-e29b-41d4-a716-446655440040",
+    causation_id: str = "550e8400-e29b-41d4-a716-446655440041",
     payload: Optional[dict] = None,
 ) -> EventEnvelope:
     env = EventEnvelope(
+        id=str(uuid.uuid4()),
         type=event_type,
+        version=1,
+        timestamp=datetime.now(timezone.utc).isoformat(),
         correlationId=correlation_id,
         causationId=causation_id,
         source="m1-uploader",
@@ -63,8 +69,8 @@ class TestSaveToOutbox:
         envelope = _make_envelope(
             event_id="evt-456",
             event_type="m1.video.uploaded",
-            correlation_id="saga-789",
-            causation_id="evt-parent-001",
+            correlation_id="550e8400-e29b-41d4-a716-446655440042",
+            causation_id="550e8400-e29b-41d4-a716-446655440043",
             payload={"videoId": "v123", "size": 1024},
         )
 
@@ -77,9 +83,11 @@ class TestSaveToOutbox:
         assert params[0] == "evt-456"
         assert params[1] == "m1.video.uploaded"
         assert params[2] == "m1.video.uploaded"  # routing_key default = type
-        assert params[3] == "saga-789"
-        assert params[4] == "evt-parent-001"
+        assert params[3] == "550e8400-e29b-41d4-a716-446655440042"
+        assert params[4] == "550e8400-e29b-41d4-a716-446655440043"
         assert params[5] == "m1-uploader"
+        assert params[7] == 1
+        assert params[8] == envelope.timestamp
 
     def test_save_to_outbox_no_hace_commit(self):
         """
@@ -176,6 +184,7 @@ class TestConsultasYDDL:
         assert "CREATE TABLE IF NOT EXISTS outbox" in sql
         mock_conn.commit.assert_called_once()
 
+
     def test_get_outbox_event_con_conn(self):
         """get_outbox_event ejecuta SELECT por id."""
         mock_conn = MagicMock()
@@ -220,3 +229,20 @@ class TestConsultasYDDL:
         assert "SET status = 'PUBLISHED'" in sql
         assert params == ("evt-001",)
         mock_conn.commit.assert_called_once()
+
+
+def test_reconstruct_envelope_preserva_version_y_timestamp():
+    timestamp = "2026-01-02T03:04:05+00:00"
+    envelope = reconstruct_envelope_from_outbox({
+        "id": "550e8400-e29b-41d4-a716-446655440080",
+        "event_type": "m1.video.uploaded",
+        "correlation_id": "550e8400-e29b-41d4-a716-446655440081",
+        "causation_id": None,
+        "source": "module-1",
+        "payload": {"contentId": "video-1"},
+        "version": 1,
+        "timestamp": timestamp,
+    })
+
+    assert envelope.timestamp == timestamp
+    assert envelope.version == 1

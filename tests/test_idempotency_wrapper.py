@@ -38,8 +38,12 @@ from reliability import DLQ_EXCHANGE, RETRY_EXCHANGE
 def _make_envelope(event_id: str = "evt-001") -> EventEnvelope:
     """Construye un EventEnvelope con un ID predecible para pruebas."""
     env = EventEnvelope(
+        id="550e8400-e29b-41d4-a716-446655440020",
         type="m1.video.uploaded",
-        correlationId="saga-test-001",
+        version=1,
+        timestamp="2026-01-01T00:00:00Z",
+        correlationId="550e8400-e29b-41d4-a716-446655440021",
+        source="module-1",
         payload={"contentId": "vid_abc"},
     )
     object.__setattr__(env, "id", event_id)

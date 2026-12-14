@@ -68,9 +68,11 @@ def reconstruct_envelope_from_outbox(row: Dict[str, Any]) -> EventEnvelope:
     envelope = EventEnvelope(
         id=str(row["id"]),
         type=str(row["event_type"]),
+        version=int(row["version"]),
+        timestamp=str(row["timestamp"]),
         correlationId=str(row["correlation_id"]),
         causationId=causation_str,
-        source=str(row.get("source") or "module-2"),
+        source=str(row["source"]),
         payload=payload_data,
     )
     return envelope

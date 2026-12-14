@@ -18,6 +18,7 @@ paths:
           description: Identificador único de correlación (correlationId) asignado a la saga.
           schema:
             type: string
+            format: uuid
           example: "550e8400-e29b-41d4-a716-446655440000"
       responses:
         '200':
@@ -27,13 +28,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/TraceabilityResponse'
         '400':
-          description: CorrelationId inválido o vacío.
+          description: CorrelationId vacío o con formato UUID inválido.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
               example:
-                detail: "'correlation_id' es obligatorio y no puede estar vacío."
+                detail: "'correlation_id' debe tener formato UUID válido."
         '404':
           description: No existen eventos para el correlationId suministrado.
           content:
@@ -63,6 +64,7 @@ paths:
           description: Identificador de correlación de la saga.
           schema:
             type: string
+            format: uuid
           example: "550e8400-e29b-41d4-a716-446655440000"
       responses:
         '200':
@@ -72,7 +74,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TraceabilityResponse'
         '400':
-          description: CorrelationId inválido o vacío.
+          description: CorrelationId vacío o con formato UUID inválido.
           content:
             application/json:
               schema:

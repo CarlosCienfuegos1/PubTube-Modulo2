@@ -30,7 +30,7 @@ Uso recomendado — middleware automático en subscribe_events (US-B4b):
 
     def mi_handler(envelope):
         # Firma limpia: solo el sobre del evento.
-        # El SDK gestiona el ACK/NACK y la idempotencia de forma transparente.
+        # El SDK gestiona el ACK, la idempotencia y el enrutamiento de fallos.
         print(f"Procesando: {envelope.payload['contentId']}")
 
     subscribe_events(
@@ -49,6 +49,7 @@ from typing import Callable, Generator, Optional
 import pika
 import psycopg
 import psycopg.errors
+from reliability import route_failed_message
 
 from reliability import route_failed_message
 
@@ -227,6 +228,17 @@ def claim_event(consumer_id: str, event_id: str) -> Generator[bool, None, None]:
 
 
 # ─── Middleware de idempotencia (US-B4b) ─────────────────────────────────────
+
+def remove_processed_event(consumer_id: str, event_id: str) -> None:
+    """Elimina el registro provisional cuando el handler no pudo procesar el evento."""
+    with _get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM processed_events WHERE event_id = %s AND consumer_id = %s",
+                (event_id, consumer_id),
+            )
+        conn.commit()
+
 
 def make_idempotent_middleware(consumer_id: str, handler_fn: Callable) -> Callable:
     """

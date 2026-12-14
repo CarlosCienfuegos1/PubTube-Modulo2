@@ -10,12 +10,25 @@ Correr con:
     pytest tests/test_event_store.py -v
 """
 import uuid
+from datetime import datetime, timezone
 import psycopg
 import pytest
 
 from config import POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD
 from envelope import EventEnvelope
 from event_store import init_db, insert_event, get_events_by_correlation_id
+
+
+def _event(event_type, correlation_id, payload):
+    return EventEnvelope(
+        id=str(uuid.uuid4()),
+        type=event_type,
+        version=1,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        correlationId=correlation_id,
+        source="module-1",
+        payload=payload,
+    )
 
 
 @pytest.fixture
@@ -36,11 +49,7 @@ def db_connection():
 
 def test_insert_event_persiste_correctamente(db_connection):
     correlation_id = str(uuid.uuid4())
-    evento = EventEnvelope(
-        type="m1.video.uploaded",
-        correlationId=correlation_id,
-        payload={"contentId": "test_video_123"},
-    )
+    evento = _event("m1.video.uploaded", correlation_id, {"contentId": "test_video_123"})
 
     insertado = insert_event(evento, routing_key="m1.video.uploaded")
     assert insertado is True
@@ -54,11 +63,7 @@ def test_insert_event_persiste_correctamente(db_connection):
 def test_insert_event_es_idempotente(db_connection):
     """El mismo evento (mismo id) insertado dos veces no debe duplicarse."""
     correlation_id = str(uuid.uuid4())
-    evento = EventEnvelope(
-        type="m1.metadata.updated",
-        correlationId=correlation_id,
-        payload={"contentId": "test_video_456"},
-    )
+    evento = _event("m1.metadata.updated", correlation_id, {"contentId": "test_video_456"})
 
     primera_insercion = insert_event(evento, routing_key="m1.metadata.updated")
     segunda_insercion = insert_event(evento, routing_key="m1.metadata.updated")  # mismo id
@@ -73,8 +78,8 @@ def test_insert_event_es_idempotente(db_connection):
 def test_get_events_by_correlation_id_ordena_cronologicamente(db_connection):
     correlation_id = str(uuid.uuid4())
 
-    primero = EventEnvelope(type="m1.video.uploaded", correlationId=correlation_id, payload={"paso": 1})
-    segundo = EventEnvelope(type="m1.metadata.updated", correlationId=correlation_id, payload={"paso": 2})
+    primero = _event("m1.video.uploaded", correlation_id, {"paso": 1})
+    segundo = _event("m1.metadata.updated", correlation_id, {"paso": 2})
 
     insert_event(primero, routing_key="m1.video.uploaded")
     insert_event(segundo, routing_key="m1.metadata.updated")

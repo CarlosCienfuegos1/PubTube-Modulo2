@@ -11,6 +11,7 @@ from saga_orchestrator import SAGA_EVENTS, SAGA_QUEUE, SagaOrchestrator
 from saga_store import SagaRepository
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
 def main() -> None:
@@ -23,14 +24,26 @@ def main() -> None:
             try:
                 orchestrator.expire_due()
             except Exception:
-                logging.getLogger(__name__).exception("Error revisando timeouts de Saga")
+                logger.exception("Error revisando timeouts de Saga")
             time.sleep(1)
 
     threading.Thread(target=timeout_loop, daemon=True).start()
+
+    def handle_event(envelope):
+        saga = orchestrator.handle(envelope)
+        logger.info(
+            "Saga event processed: correlationId=%s type=%s state=%s notificationId=%s",
+            envelope.correlationId,
+            envelope.type,
+            saga.state.value,
+            saga.pending_notification_id or envelope.payload.get("notificationId"),
+        )
+        return saga
+
     subscribe_events(
         queue=SAGA_QUEUE,
         routing_keys=SAGA_EVENTS,
-        on_event=orchestrator.handle,
+        on_event=handle_event,
         idempotent=True,
     )
 

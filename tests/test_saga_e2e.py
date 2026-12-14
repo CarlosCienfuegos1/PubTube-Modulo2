@@ -71,7 +71,7 @@ def _get_message(channel, queue, timeout=10):
 
 def test_saga_happy_path_usa_rabbitmq_y_postgresql_reales():
     db, rabbit = _connections_or_skip()
-    correlation_id = f"e2e-{uuid.uuid4()}"
+    correlation_id = str(uuid.uuid4())
     input_queue = f"e2e.saga.input.{uuid.uuid4()}"
     command_queue = f"e2e.saga.commands.{uuid.uuid4()}"
     try:
@@ -108,18 +108,33 @@ def test_saga_happy_path_usa_rabbitmq_y_postgresql_reales():
             repository, timeout_seconds=30, max_step_retries=1
         )
 
-        publish_event("m3.publish.scheduled", {"contentId": "e2e-video"}, correlation_id)
+        publish_event(
+            "m3.publish.scheduled",
+            {"contentId": "e2e-video"},
+            correlation_id,
+            source="module-3",
+        )
         scheduled = _get_message(input_channel, input_queue)
         orchestrator.handle(scheduled)
         command = _get_message(input_channel, command_queue)
         assert command.type == "m2.publish.execute"
 
-        publish_event("m3.publish.completed", {"youtubeVideoId": "yt-e2e"}, correlation_id)
+        publish_event(
+            "m3.publish.completed",
+            {"youtubeVideoId": "yt-e2e"},
+            correlation_id,
+            source="module-3",
+        )
         orchestrator.handle(_get_message(input_channel, input_queue))
         notification = _get_message(input_channel, command_queue)
         assert notification.type == "m2.notify.requested"
 
-        publish_event("m4.team.notified", {"channel": "e2e"}, correlation_id)
+        publish_event(
+            "m4.team.notified",
+            {"notificationId": notification.payload["notificationId"]},
+            correlation_id,
+            source="module-4",
+        )
         orchestrator.handle(_get_message(input_channel, input_queue))
         assert repository.get(correlation_id).state == SagaState.COMPLETED
     finally:
