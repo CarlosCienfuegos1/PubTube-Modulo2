@@ -14,17 +14,10 @@ from saga_store import SagaRepository
 SAGA_QUEUE = "q.m2.saga"
 SAGA_EVENTS = [
     "m3.publish.scheduled",
-    "publish.scheduled",
     "m3.publish.completed",
-    "publish.completed",
     "m3.publish.failed",
-    "publish.failed",
     "m4.team.notified",
-    "m4.notify.sent",
-    "notify.sent",
     "m4.notify.failed",
-    "notify.failed",
-    "m4.team.notification.failed",
 ]
 
 
@@ -54,7 +47,7 @@ class SagaOrchestrator:
     def handle(self, event: EventEnvelope) -> SagaInstance:
         saga = self.repository.get(event.correlationId)
         if saga is None:
-            if event.type not in ("m3.publish.scheduled", "publish.scheduled"):
+            if event.type != "m3.publish.scheduled":
                 raise ValueError(
                     f"No existe una Saga para {event.type} y no es un disparador válido."
                 )
@@ -90,5 +83,6 @@ class SagaOrchestrator:
             routing_key=routing_key,
             payload=payload,
             correlation_id=causation.correlationId,
+            source="module-2",
             causation_id=causation.id,
         )

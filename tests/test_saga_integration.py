@@ -5,6 +5,7 @@ pruebas no requieren infraestructura externa y corren en cada push/PR.
 """
 
 from datetime import datetime, timedelta, timezone
+import uuid
 
 from envelope import EventEnvelope
 from saga import SagaState
@@ -28,8 +29,20 @@ class MemoryRepository:
         ]
 
 
-def envelope(event_type, correlation_id="integration-1"):
-    return EventEnvelope(type=event_type, correlationId=correlation_id, payload={"contentId": "c-1"})
+def envelope(
+    event_type,
+    correlation_id="550e8400-e29b-41d4-a716-446655440010",
+    payload=None,
+):
+    return EventEnvelope(
+        id=str(uuid.uuid4()),
+        type=event_type,
+        version=1,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        correlationId=correlation_id,
+        source="module-3",
+        payload=payload or {"contentId": "c-1"},
+    )
 
 
 def test_orchestrator_happy_path():
@@ -40,10 +53,18 @@ def test_orchestrator_happy_path():
         publisher=lambda **kwargs: published.append(kwargs),
     )
     orchestrator.handle(envelope("m3.publish.scheduled"))
-    orchestrator.handle(envelope("m3.publish.completed"))
-    orchestrator.handle(envelope("m4.team.notified"))
+    orchestrator.handle(
+        envelope("m3.publish.completed", payload={"youtubeVideoId": "yt-1"})
+    )
+    notification = published[-1]["payload"]
+    orchestrator.handle(
+        envelope(
+            "m4.team.notified",
+            payload={"notificationId": notification["notificationId"]},
+        )
+    )
 
-    saga = orchestrator.repository.get("integration-1")
+    saga = orchestrator.repository.get("550e8400-e29b-41d4-a716-446655440010")
     assert saga.state == SagaState.COMPLETED
     assert [item["routing_key"] for item in published] == [
         "m2.publish.execute",
@@ -58,10 +79,10 @@ def test_orchestrator_failure_emits_rollback():
         max_step_retries=0,
         publisher=lambda **kwargs: published.append(kwargs),
     )
-    orchestrator.handle(envelope("publish.scheduled"))
-    orchestrator.handle(envelope("publish.failed"))
+    orchestrator.handle(envelope("m3.publish.scheduled"))
+    orchestrator.handle(envelope("m3.publish.failed"))
 
-    assert orchestrator.repository.get("integration-1").state == SagaState.FAILED
+    assert orchestrator.repository.get("550e8400-e29b-41d4-a716-446655440010").state == SagaState.FAILED
     assert published[-1]["routing_key"] == "m2.publish.rollback"
 
 
@@ -74,8 +95,8 @@ def test_orchestrator_timeout_emits_rollback():
         max_step_retries=0,
         publisher=lambda **kwargs: published.append(kwargs),
     )
-    orchestrator.handle(envelope("publish.scheduled"))
-    saga = repository.get("integration-1")
+    orchestrator.handle(envelope("m3.publish.scheduled"))
+    saga = repository.get("550e8400-e29b-41d4-a716-446655440010")
     saga.deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
 
     assert orchestrator.expire_due() == 1

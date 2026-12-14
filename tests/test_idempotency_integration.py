@@ -350,8 +350,12 @@ class TestMiddlewareIntegracionReentrega:
         wrapped = make_idempotent_middleware(consumer_id, mi_handler)
 
         envelope = EventEnvelope(
+            id=event_id,
             type="m1.video.uploaded",
-            correlationId="saga-integ-001",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440030",
+            source="module-1",
             payload={"contentId": "video_123"},
         )
         object.__setattr__(envelope, "id", event_id)
@@ -396,8 +400,12 @@ class TestMiddlewareIntegracionReentrega:
             contador += 1
 
         envelope = EventEnvelope(
+            id=event_id,
             type="m1.video.uploaded",
-            correlationId="saga-integ-002",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440031",
+            source="module-1",
             payload={"contentId": "video_456"},
         )
         object.__setattr__(envelope, "id", event_id)

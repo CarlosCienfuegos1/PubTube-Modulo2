@@ -1,5 +1,7 @@
 """API HTTP para consultar la trazabilidad de una saga."""
 
+import uuid
+
 from fastapi import FastAPI, HTTPException, Query
 
 from traceability import get_traceability, get_traceability_by_correlation_id
@@ -42,6 +44,7 @@ def health_check():
     summary="Consultar todos los eventos, opcionalmente filtrados por correlationId",
     responses={
         200: {"description": "Eventos encontrados.", "content": {"application/json": {"schema": EVENT_LIST_RESPONSE}}},
+        400: {"description": "El correlationId debe tener formato UUID válido."},
         500: {"description": "Error interno al consultar el Event Store."},
     },
 )
@@ -53,7 +56,10 @@ def query_events(
     )
 ) -> list[dict[str, object]]:
     """Consulta todos los eventos, opcionalmente filtrados por correlationId."""
-    return get_traceability(correlation_id)
+    try:
+        return get_traceability(correlation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get(
@@ -61,7 +67,7 @@ def query_events(
     tags=["Traceability"],
     summary="Consultar trazabilidad por correlationId (vía Gateway)",
     responses={
-        400: {"description": "El correlationId es obligatorio."},
+        400: {"description": "El correlationId es obligatorio y debe ser un UUID válido."},
         404: {"description": "No hay eventos para el correlationId indicado."},
     },
 )
@@ -85,7 +91,7 @@ def query_events(
                 }
             },
         },
-        400: {"description": "El correlationId es obligatorio."},
+        400: {"description": "El correlationId es obligatorio y debe ser un UUID válido."},
         404: {"description": "No hay eventos para el correlationId indicado."},
         500: {"description": "Error interno al consultar el Event Store."},
     },
@@ -103,4 +109,7 @@ def query_traceability(correlation_id: str) -> dict[str, object]:
             detail=f"No se encontraron eventos para correlationId '{correlation_id.strip()}'.",
         )
 
-    return {"correlationId": correlation_id.strip(), "events": events}
+    return {
+        "correlationId": str(uuid.UUID(correlation_id.strip())),
+        "events": events,
+    }

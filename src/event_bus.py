@@ -19,6 +19,8 @@ reintentar, evitando saturar la red con reintentos agresivos.
 import inspect
 import time
 import logging
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 import pika
@@ -131,8 +133,8 @@ def publish_event(
     routing_key: str,
     payload: Dict[str, Any],
     correlation_id: str,
+    source: str,
     causation_id: Optional[str] = None,
-    source: str = "module-2",
 ) -> EventEnvelope:
     """
     Publica un evento al exchange 'pubtube.events'.
@@ -147,9 +149,9 @@ def publish_event(
         payload:        Diccionario con los datos del evento (body del mensaje).
         correlation_id: ID que une todos los eventos de un mismo flujo de negocio
                         (por ejemplo, el ID de la Saga de publicación de un video).
+        source:         Identificador del módulo que emite el evento.
         causation_id:   (Opcional) ID del evento que provocó este evento. Permite
                         trazar la cadena causal entre eventos.
-        source:         Identificador del módulo que emite el evento.
 
     Returns:
         El EventEnvelope que se publicó (útil para logging o pruebas).
@@ -164,7 +166,8 @@ def publish_event(
         envelope = publish_event(
             routing_key="m1.video.uploaded",
             payload={"contentId": "abc123", "storageUrl": "s3://..."},
-            correlation_id="saga-xyz-001",
+            correlation_id="550e8400-e29b-41d4-a716-446655440000",
+            source="module-1",
         )
         print(f"Evento publicado: {envelope.id}")
     """
@@ -175,25 +178,28 @@ def publish_event(
     if not correlation_id or not correlation_id.strip():
         raise ValueError(
             "'correlation_id' es obligatorio y no puede estar vacío. "
-            "Debe ser un UUID o un identificador único del flujo de negocio."
+            "Debe ser un UUID válido."
         )
     if not routing_key or not routing_key.strip():
         raise ValueError("'routing_key' es obligatoria y no puede estar vacía.")
 
     envelope = EventEnvelope(
+        id=str(uuid.uuid4()),
         type=routing_key,
+        version=1,
+        timestamp=datetime.now(timezone.utc).isoformat(),
         correlationId=correlation_id,
         causationId=causation_id,
         source=source,
         payload=payload,
     )
-    return publish_envelope(envelope, routing_key=routing_key, confirm_delivery=False)
+    return publish_envelope(envelope, routing_key=routing_key, confirm_delivery=True)
 
 
 def publish_envelope(
     envelope: EventEnvelope,
     routing_key: Optional[str] = None,
-    confirm_delivery: bool = False,
+    confirm_delivery: bool = True,
 ) -> EventEnvelope:
     """
     Publica un EventEnvelope ya existente al exchange 'pubtube.events'.
@@ -205,8 +211,8 @@ def publish_envelope(
     Args:
         envelope:         Instancia válida de EventEnvelope.
         routing_key:      Routing key destino. Si es None o vacía, usa envelope.type.
-        confirm_delivery: Si True, activa confirmaciones de entrega (Publisher Confirms)
-                          en el canal pika para asegurar confirmación del broker (US-B5b).
+        confirm_delivery: Se conserva por compatibilidad; Publisher Confirms se
+                          habilita siempre para evitar publicaciones silenciosamente perdidas.
 
     Returns:
         El EventEnvelope publicado.
@@ -227,28 +233,39 @@ def publish_envelope(
 
     # _connect_with_retry ya maneja los reintentos de conexión con backoff.
     conn = _connect_with_retry()
-    channel = conn.channel()
+    try:
+        channel = conn.channel()
 
-    if confirm_delivery:
         channel.confirm_delivery()
 
-    channel.exchange_declare(
-        exchange=EXCHANGE_NAME,
-        exchange_type=EXCHANGE_TYPE,
-        durable=True,
-    )
-    channel.basic_publish(
-        exchange=EXCHANGE_NAME,
-        routing_key=rk,
-        body=body,
-        properties=pika.BasicProperties(
-            delivery_mode=2,           # persistente: sobrevive a reinicios del broker
-            content_type="application/json",
-            correlation_id=envelope.correlationId,
-        ),
-    )
-    conn.close()
-    logger.info("Envelope '%s' publicado. ID: %s", rk, envelope.id)
+        channel.exchange_declare(
+            exchange=EXCHANGE_NAME,
+            exchange_type=EXCHANGE_TYPE,
+            durable=True,
+        )
+        channel.basic_publish(
+            exchange=EXCHANGE_NAME,
+            routing_key=rk,
+            body=body,
+            mandatory=True,
+            properties=pika.BasicProperties(
+                delivery_mode=2,           # persistente: sobrevive a reinicios del broker
+                content_type="application/json",
+                correlation_id=envelope.correlationId,
+            ),
+        )
+        logger.info(
+            "Evento publicado: correlationId=%s type=%s state=%s notificationId=%s "
+            "id=%s routing_key=%s",
+            envelope.correlationId,
+            envelope.type,
+            envelope.payload.get("state", envelope.payload.get("failedState")),
+            envelope.payload.get("notificationId"),
+            envelope.id,
+            rk,
+        )
+    finally:
+        conn.close()
     return envelope
 
 
@@ -337,6 +354,22 @@ def subscribe_events(
             conn = _connect_with_retry()
             channel = conn.channel()
 
+            channel.exchange_declare(
+                exchange=EXCHANGE_NAME,
+                exchange_type=EXCHANGE_TYPE,
+                durable=True,
+            )
+            channel.exchange_declare(
+                exchange=RETRY_EXCHANGE,
+                exchange_type="direct",
+                durable=True,
+            )
+            channel.exchange_declare(
+                exchange=DLQ_EXCHANGE,
+                exchange_type="direct",
+                durable=True,
+            )
+
             # Declaramos la cola idempotentemente (si ya existe, no hace nada)
             channel.queue_declare(
                 queue=queue,
@@ -368,13 +401,6 @@ def subscribe_events(
             )
 
             # Vinculamos cada routing key a la cola
-            channel.exchange_declare(
-                exchange=EXCHANGE_NAME,
-                exchange_type=EXCHANGE_TYPE,
-                durable=True,
-            )
-            channel.exchange_declare(exchange=RETRY_EXCHANGE, exchange_type="direct", durable=True)
-            channel.exchange_declare(exchange=DLQ_EXCHANGE, exchange_type="direct", durable=True)
             for rk in routing_keys:
                 channel.queue_bind(
                     exchange=EXCHANGE_NAME,
@@ -399,10 +425,10 @@ def subscribe_events(
                     envelope = EventEnvelope.deserialize(body.decode("utf-8"))
                     validate_event_contract(envelope.model_dump(mode="json"))
                 except (ValidationError, JsonSchemaValidationError, ValueError) as exc:
-                    # Si el mensaje no es un EventEnvelope válido, lo descartamos
-                    # con NACK sin requeue para no bloquear la cola con basura.
+                    # Los mensajes inválidos siguen la misma política retry/DLQ.
                     logger.error(
-                        "Mensaje inválido descartado (routing_key=%s): %s",
+                        "Mensaje inválido enrutado a retry/DLQ "
+                        "(routing_key=%s): %s",
                         method.routing_key, exc,
                     )
                     route_failed_message(
@@ -411,12 +437,21 @@ def subscribe_events(
                     return
 
                 logger.info(
-                    "Evento recibido: type='%s', id='%s'",
-                    envelope.type, envelope.id,
+                    "Evento recibido: correlationId=%s type=%s state=%s "
+                    "notificationId=%s id=%s",
+                    envelope.correlationId,
+                    envelope.type,
+                    envelope.payload.get("state", envelope.payload.get("failedState")),
+                    envelope.payload.get("notificationId"),
+                    envelope.id,
                 )
                 if _middleware_callback is not None:
                     # Opción 2: Middleware transparente gestiona filtrado de duplicados,
+<<<<<<< Updated upstream
                     # persistencia transaccional tras éxito, ACK y reintentos/DLQ (US-B3).
+=======
+                    # ejecución del handler y ACK/NACK automáticamente.
+>>>>>>> Stashed changes
                     _middleware_callback(envelope, ch, method, properties, body)
                 else:
                     # Modo directo (auto_ack=True o idempotent=False)

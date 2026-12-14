@@ -37,30 +37,23 @@ def setup():
 
     # Declarar colas y bindings por consumidor oficial (coincidente con definitions.json)
     queues_bindings = [
-        ("q.m1.content", ["m3.publish.completed"]),
-        ("q.m3.publish", ["m1.metadata.updated"]),
+        ("q.m1.content", ["m3.publish.completed", "m2.publish.rollback"]),
+        ("q.m3.publish", ["m1.metadata.updated", "m2.publish.execute"]),
         ("q.m4.experience", [
             "m1.video.uploaded",
             "m1.metadata.updated",
             "m3.publish.scheduled",
             "m3.publish.completed",
-            "m3.publish.failed",
-            "m4.team.notified"
+            "m3.publish.failed"
         ]),
+        ("q.m4.notifications", ["m2.notify.requested"]),
         ("q.m2.event_store", ["#"]),
         ("q.m2.saga", [
             "m3.publish.scheduled",
-            "publish.scheduled",
             "m3.publish.completed",
-            "publish.completed",
             "m3.publish.failed",
-            "publish.failed",
             "m4.team.notified",
-            "m4.notify.sent",
-            "notify.sent",
             "m4.notify.failed",
-            "notify.failed",
-            "m4.team.notification.failed",
         ])
     ]
 

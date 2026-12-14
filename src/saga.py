@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from envelope import EventEnvelope
 
@@ -31,6 +32,8 @@ class SagaInstance:
     correlation_id: str
     state: SagaState
     content_id: Optional[str] = None
+    publication_payload: Optional[Dict[str, Any]] = None
+    pending_notification_id: Optional[str] = None
     deadline: Optional[datetime] = None
     step_attempts: Dict[str, int] = field(default_factory=dict)
     max_step_retries: int = 2
@@ -68,38 +71,41 @@ class SagaInstance:
         self._ensure_correlation(event)
         if self.state in (SagaState.COMPLETED, SagaState.FAILED):
             return
-        if event.type in ("m3.publish.completed", "publish.completed"):
+        if event.type == "m3.publish.completed":
             if self.state != SagaState.PUBLISHING:
                 return
+            self.publication_payload = dict(event.payload)
+            self.pending_notification_id = self._notification_id()
             self._move_to(SagaState.WAITING_NOTIFICATION, "publication completed")
             self.step_attempts["WAITING_NOTIFICATION"] = 1
             self._set_deadline(timeout_seconds)
             emit(
                 "m2.notify.requested",
-                {"contentId": self.content_id, "publication": event.payload},
+                self._notification_payload(attempt=1),
                 event,
             )
-        elif event.type in ("m3.publish.failed", "publish.failed"):
+        elif event.type == "m3.publish.failed":
             if not self._retry_step(
                 "PUBLISHING", timeout_seconds, retries, emit, event,
                 "m2.publish.execute",
             ):
                 self._compensate("publication failed", event, emit)
-        elif event.type in (
-            "m4.notify.failed",
-            "notify.failed",
-            "m4.team.notification.failed",
-        ):
+        elif event.type == "m4.notify.failed":
             if self.state == SagaState.WAITING_NOTIFICATION:
+                if event.payload.get("notificationId") != self.pending_notification_id:
+                    return
                 if not self._retry_step(
                     "WAITING_NOTIFICATION", timeout_seconds, retries,
                     emit, event, "m2.notify.requested",
                 ):
                     self._compensate("notification failed", event, emit)
-        elif event.type in ("m4.team.notified", "m4.notify.sent", "notify.sent"):
+        elif event.type == "m4.team.notified":
             if self.state != SagaState.WAITING_NOTIFICATION:
                 return
+            if event.payload.get("notificationId") != self.pending_notification_id:
+                return
             self._move_to(SagaState.COMPLETED, "notification sent")
+            self.pending_notification_id = None
             self.deadline = None
 
     def handle_timeout(
@@ -115,8 +121,12 @@ class SagaInstance:
             and now >= self.deadline
         ):
             synthetic = EventEnvelope(
+                id=str(uuid4()),
                 type="saga.timeout",
+                version=1,
+                timestamp=datetime.now(timezone.utc).isoformat(),
                 correlationId=self.correlation_id,
+                source="module-2",
                 payload={"state": self.state.value},
             )
             if not self._retry_step(
@@ -143,6 +153,7 @@ class SagaInstance:
             return
         previous = self.state
         self._move_to(SagaState.FAILED, reason)
+        self.pending_notification_id = None
         self.deadline = None
         emit(
             "m2.publish.rollback",
@@ -172,11 +183,39 @@ class SagaInstance:
         attempt += 1
         self.step_attempts[step] = attempt
         self._set_deadline(max(timeout_seconds, 0.001))
-        payload = {"contentId": self.content_id, "attempt": attempt, "retry": True}
         if routing_key == "m2.notify.requested":
-            payload["publication"] = causation.payload
+            payload = self._notification_payload(attempt=attempt, retry=True)
+        else:
+            payload = {"contentId": self.content_id, "attempt": attempt, "retry": True}
         emit(routing_key, payload, causation)
         return True
+
+    def _notification_id(self) -> str:
+        reason = "publish.completed"
+        return str(
+            uuid5(
+                NAMESPACE_URL,
+                f"{self.correlation_id}:{self.content_id}:{reason}",
+            )
+        )
+
+    def _notification_payload(
+        self,
+        attempt: int,
+        retry: bool = False,
+    ) -> Dict[str, Any]:
+        if self.pending_notification_id is None:
+            self.pending_notification_id = self._notification_id()
+        payload: Dict[str, Any] = {
+            "notificationId": self.pending_notification_id,
+            "reason": "publish.completed",
+            "attempt": attempt,
+            "contentId": self.content_id,
+            "publication": self.publication_payload or {},
+        }
+        if retry:
+            payload["retry"] = True
+        return payload
 
     def _ensure_correlation(self, event: EventEnvelope) -> None:
         if event.correlationId != self.correlation_id:

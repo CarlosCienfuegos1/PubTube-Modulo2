@@ -11,6 +11,7 @@ Si PostgreSQL no está disponible, los tests se saltan automáticamente.
 """
 
 from typing import Any, Optional
+from datetime import datetime, timezone
 import uuid
 import psycopg
 from psycopg import sql
@@ -93,11 +94,14 @@ def limpiar_tablas(db_ready):
 def _make_envelope(
     event_id: Optional[str] = None,
     event_type: str = "m1.video.uploaded",
-    correlation_id: str = "saga-outbox-001",
+    correlation_id: str = "550e8400-e29b-41d4-a716-446655440050",
     payload: Optional[dict] = None,
 ) -> EventEnvelope:
     env = EventEnvelope(
+        id=event_id or str(uuid.uuid4()),
         type=event_type,
+        version=1,
+        timestamp=datetime.now(timezone.utc).isoformat(),
         correlationId=correlation_id,
         source="m1-uploader",
         payload=payload or {"videoId": "vid_xyz", "title": "Tutorial PubTube"},
@@ -156,7 +160,7 @@ class TestOutboxPersistenciaTransaccional:
         assert registro_outbox["id"] == envelope.id
         assert registro_outbox["event_type"] == "m1.video.uploaded"
         assert registro_outbox["routing_key"] == "m1.video.uploaded"
-        assert registro_outbox["correlation_id"] == "saga-outbox-001"
+        assert registro_outbox["correlation_id"] == "550e8400-e29b-41d4-a716-446655440050"
         assert registro_outbox["status"] == "PENDING"
         assert registro_outbox["payload"]["title"] == "Tutorial PubTube"
         assert registro_outbox["published_at"] is None
@@ -242,8 +246,14 @@ class TestOutboxPersistenciaTransaccional:
         Una operación de negocio compleja puede generar múltiples eventos
         (ej: video.uploaded y video.notification.requested) en la misma transacción.
         """
-        envelope_1 = _make_envelope(event_id="evt-multi-1", event_type="m1.video.uploaded")
-        envelope_2 = _make_envelope(event_id="evt-multi-2", event_type="m1.notification.requested")
+        envelope_1 = _make_envelope(
+            event_id="550e8400-e29b-41d4-a716-446655440051",
+            event_type="m1.video.uploaded",
+        )
+        envelope_2 = _make_envelope(
+            event_id="550e8400-e29b-41d4-a716-446655440052",
+            event_type="m1.notification.requested",
+        )
 
         conn = get_connection()
         with conn.transaction():
@@ -262,12 +272,12 @@ class TestOutboxPersistenciaTransaccional:
         pending = get_pending_events(limit=10)
         assert len(pending) == 2
         ids = [p["id"] for p in pending]
-        assert "evt-multi-1" in ids
-        assert "evt-multi-2" in ids
+        assert "550e8400-e29b-41d4-a716-446655440051" in ids
+        assert "550e8400-e29b-41d4-a716-446655440052" in ids
 
     def test_transactional_scope_context_manager_exitoso(self):
         """Prueba del helper transactional_scope con commit exitoso."""
-        envelope = _make_envelope(event_id="evt-scope-ok")
+        envelope = _make_envelope(event_id="550e8400-e29b-41d4-a716-446655440053")
 
         with transactional_scope() as conn:
             with conn.cursor() as cur:
@@ -279,11 +289,11 @@ class TestOutboxPersistenciaTransaccional:
 
         assert _contar_filas("dummy_business_items") == 1
         assert _contar_filas("outbox") == 1
-        assert get_outbox_event("evt-scope-ok") is not None
+        assert get_outbox_event("550e8400-e29b-41d4-a716-446655440053") is not None
 
     def test_transactional_scope_context_manager_con_rollback(self):
         """Prueba del helper transactional_scope revirtiendo todo ante error."""
-        envelope = _make_envelope(event_id="evt-scope-fail")
+        envelope = _make_envelope(event_id="550e8400-e29b-41d4-a716-446655440054")
 
         with pytest.raises(ValueError, match="Fallo de prueba en scope"):
             with transactional_scope() as conn:
@@ -297,27 +307,27 @@ class TestOutboxPersistenciaTransaccional:
 
         assert _contar_filas("dummy_business_items") == 0
         assert _contar_filas("outbox") == 0
-        assert get_outbox_event("evt-scope-fail") is None
+        assert get_outbox_event("550e8400-e29b-41d4-a716-446655440054") is None
 
     def test_marcar_como_publicado_actualiza_estado(self):
         """Verifica que mark_as_published actualice el estado a PUBLISHED y la fecha."""
-        envelope = _make_envelope(event_id="evt-publish-test")
+        envelope = _make_envelope(event_id="550e8400-e29b-41d4-a716-446655440055")
 
         with transactional_scope() as conn:
             save_to_outbox(conn, envelope)
 
         # Antes de publicar
-        evento_antes = get_outbox_event("evt-publish-test")
+        evento_antes = get_outbox_event("550e8400-e29b-41d4-a716-446655440055")
         assert evento_antes is not None
         assert evento_antes["status"] == "PENDING"
         assert evento_antes["published_at"] is None
 
         # Marcamos como publicado
-        actualizado = mark_as_published("evt-publish-test")
+        actualizado = mark_as_published("550e8400-e29b-41d4-a716-446655440055")
         assert actualizado is True
 
         # Después de publicar
-        evento_despues = get_outbox_event("evt-publish-test")
+        evento_despues = get_outbox_event("550e8400-e29b-41d4-a716-446655440055")
         assert evento_despues is not None
         assert evento_despues["status"] == "PUBLISHED"
         assert evento_despues["published_at"] is not None

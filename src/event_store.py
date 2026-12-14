@@ -87,7 +87,7 @@ def get_events_by_correlation_id(correlation_id: str) -> list[dict]:
     SELECT id, type, version, timestamp, correlation_id, causation_id, source, routing_key, payload, received_at
     FROM events
     WHERE correlation_id::text = %s
-    ORDER BY received_at ASC
+    ORDER BY received_at ASC, id ASC
     """
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
@@ -101,7 +101,7 @@ def get_all_events() -> list[dict]:
     SELECT id, type, version, timestamp, correlation_id, causation_id, source,
            routing_key, payload, received_at
     FROM events
-    ORDER BY received_at ASC
+    ORDER BY received_at ASC, id ASC
     """
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:

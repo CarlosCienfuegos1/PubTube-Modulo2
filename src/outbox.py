@@ -44,12 +44,21 @@ CREATE TABLE IF NOT EXISTS outbox (
     routing_key     TEXT NOT NULL,
     correlation_id  TEXT NOT NULL,
     causation_id    TEXT,
-    source          TEXT NOT NULL DEFAULT 'module-2',
+    source          TEXT NOT NULL,
     payload         JSONB NOT NULL,
     status          TEXT NOT NULL DEFAULT 'PENDING',
+    version         INTEGER NOT NULL DEFAULT 1,
+    timestamp       TEXT NOT NULL DEFAULT now()::text,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     published_at    TIMESTAMPTZ
 );
+
+ALTER TABLE outbox
+    ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE outbox
+    ADD COLUMN IF NOT EXISTS timestamp TEXT NOT NULL DEFAULT now()::text;
+ALTER TABLE outbox
+    ALTER COLUMN source DROP DEFAULT;
 
 CREATE INDEX IF NOT EXISTS idx_outbox_status_created
     ON outbox (status, created_at)
@@ -116,8 +125,10 @@ INSERT INTO outbox (
     causation_id,
     source,
     payload,
+    version,
+    timestamp,
     status
-) VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING')
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING')
 ON CONFLICT (id) DO NOTHING;
 """
 
@@ -168,6 +179,8 @@ def save_to_outbox(
                 envelope.causationId,
                 envelope.source,
                 Jsonb(envelope.payload),
+                envelope.version,
+                envelope.timestamp,
             ),
         )
 

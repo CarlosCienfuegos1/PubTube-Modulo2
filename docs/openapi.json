@@ -14,7 +14,7 @@
             "name": "correlationId",
             "in": "query",
             "required": false,
-            "schema": {"type": "string"},
+            "schema": {"type": "string", "format": "uuid"},
             "description": "Filtra los eventos de un flujo."
           }
         ],
@@ -23,6 +23,7 @@
             "description": "Eventos encontrados.",
             "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/EventRecord"}}}}
           },
+          "400": {"$ref": "#/components/responses/BadRequest"},
           "500": {"$ref": "#/components/responses/InternalError"}
         }
       }
@@ -35,7 +36,7 @@
             "name": "correlationId",
             "in": "path",
             "required": true,
-            "schema": {"type": "string", "minLength": 1}
+            "schema": {"type": "string", "format": "uuid"}
           }
         ],
         "responses": {
@@ -56,11 +57,11 @@
         "type": "object",
         "required": ["id", "type", "version", "timestamp", "correlation_id", "payload"],
         "properties": {
-          "id": {"type": "string"},
+          "id": {"type": "string", "format": "uuid"},
           "type": {"type": "string"},
           "version": {"type": "integer", "const": 1},
           "timestamp": {"type": "string", "format": "date-time"},
-          "correlation_id": {"type": "string"},
+          "correlation_id": {"type": "string", "format": "uuid"},
           "causation_id": {"type": ["string", "null"]},
           "source": {"type": "string"},
           "routing_key": {"type": "string"},
@@ -83,7 +84,7 @@
       }
     },
     "responses": {
-      "BadRequest": {"description": "Solicitud inválida.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+      "BadRequest": {"description": "El correlationId debe tener formato UUID válido.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "NotFound": {"description": "No se encontraron eventos.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "InternalError": {"description": "Error interno al consultar el Event Store.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
     }

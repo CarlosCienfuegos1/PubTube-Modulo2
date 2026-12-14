@@ -1,104 +1,88 @@
-"""
-Tests unitarios del EventEnvelope.
-No requieren que RabbitMQ esté corriendo: validan solo el modelo de datos.
-
-Correr con:
-    pytest tests/test_envelope.py -v
-"""
 import json
+import uuid
+
 import pytest
 from pydantic import ValidationError
 
 from envelope import EventEnvelope
 
 
-def test_envelope_genera_id_automaticamente():
-    """El campo 'id' debe autogenerarse si no se provee."""
-    evento = EventEnvelope(type="video.uploaded", correlationId="abc-123")
-    assert evento.id  # no vacío
-    assert isinstance(evento.id, str)
+def valid_envelope_data():
+    return {
+        "id": "550e8400-e29b-41d4-a716-446655440011",
+        "type": "m1.video.uploaded",
+        "version": 1,
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "correlationId": "550e8400-e29b-41d4-a716-446655440012",
+        "source": "module-1",
+        "payload": {"contentId": "video-1"},
+    }
 
 
-def test_envelope_genera_timestamp_iso8601():
-    """El timestamp debe autogenerarse en formato ISO 8601."""
-    evento = EventEnvelope(type="video.uploaded", correlationId="abc-123")
-    # Un timestamp ISO 8601 válido siempre trae al menos un guión y una T
-    assert "T" in evento.timestamp
-    assert evento.timestamp.count("-") >= 2
+def test_envelope_requiere_todos_los_campos_del_contrato():
+    values = valid_envelope_data()
+    evento = EventEnvelope(**values)
+
+    assert evento.id == values["id"]
+    assert evento.source == "module-1"
+    assert evento.payload == {"contentId": "video-1"}
+
+    for field in ("id", "type", "version", "timestamp", "correlationId", "source", "payload"):
+        invalid = valid_envelope_data()
+        del invalid[field]
+        with pytest.raises(ValidationError):
+            EventEnvelope(**invalid)
 
 
-def test_envelope_version_default_es_1():
-    evento = EventEnvelope(type="video.uploaded", correlationId="abc-123")
-    assert evento.version == 1
-
-
-def test_envelope_causationId_es_opcional():
-    """causationId debe poder omitirse (None) sin error."""
-    evento = EventEnvelope(type="video.uploaded", correlationId="abc-123")
+def test_envelope_causation_id_es_opcional():
+    evento = EventEnvelope(**valid_envelope_data())
     assert evento.causationId is None
 
 
-def test_envelope_requiere_type():
-    """'type' es obligatorio: sin él, la validación debe fallar."""
+@pytest.mark.parametrize("field", ["id", "correlationId", "causationId"])
+@pytest.mark.parametrize("value", ["not-a-uuid", "550e8400e29b41d4a716446655440000"])
+def test_envelope_rechaza_uuid_no_canonico(field, value):
+    values = valid_envelope_data()
+    values[field] = value
     with pytest.raises(ValidationError):
-        EventEnvelope(correlationId="abc-123")  # type: ignore
+        EventEnvelope(**values)
 
 
-def test_envelope_requiere_correlationId():
-    """'correlationId' es obligatorio: sin él, la validación debe fallar."""
-    with pytest.raises(ValidationError):
-        EventEnvelope(type="video.uploaded")  # type: ignore
+def test_envelope_serializa_y_deserializa_json_valido():
+    evento = EventEnvelope(**valid_envelope_data())
+    data = json.loads(evento.serialize())
 
-
-def test_envelope_serializa_a_json_valido():
-    """El envelope debe serializar a JSON parseable con todos los campos del contrato."""
-    evento = EventEnvelope(
-        type="video.uploaded",
-        correlationId="abc-123",
-        payload={"contentId": "video_1"}
-    )
-    data = json.loads(evento.model_dump_json())
-
-    # Campos exigidos por el contrato acordado (sección 6.3 del documento del proyecto)
-    for campo in ["id", "type", "version", "timestamp", "correlationId", "causationId", "payload"]:
-        assert campo in data
-
-
-def test_envelope_payload_default_es_diccionario_vacio():
-    evento = EventEnvelope(type="video.uploaded", correlationId="abc-123")
-    assert evento.payload == {}
+    assert set(valid_envelope_data()).issubset(data)
+    assert EventEnvelope.deserialize(evento.serialize()) == evento
 
 
 def test_envelope_acepta_payload_anidado():
-    payload = {"contentId": "video_1", "meta": {"size": 123, "format": "mp4"}}
-    evento = EventEnvelope(type="video.uploaded", correlationId="abc-123", payload=payload)
+    payload = {"contentId": "video-1", "meta": {"size": 123, "format": "mp4"}}
+    values = valid_envelope_data()
+    values["payload"] = payload
+
+    evento = EventEnvelope(**values)
     assert evento.payload == payload
 
-def test_envelope_ignora_campos_nuevos_forward_compatibility():
-    """El campo version permite agregar campos nuevos sin romper consumidores existentes."""
-    json_futuro = '{"id": "1", "type": "test", "version": 2, "timestamp": "2026-01-01T00:00:00Z", "correlationId": "abc", "nuevo_campo_del_futuro": "hola", "payload": {}}'
-    # No debe arrojar ValidationError, simplemente lo descarta
-    evento = EventEnvelope.deserialize(json_futuro)
-    assert evento.version == 2
-    assert not hasattr(evento, "nuevo_campo_del_futuro")
 
-def test_envelope_propagacion_flujo_3_eventos():
-    """Prueba la propagación de correlationId y causationId en una cadena de 3 eventos (US-B2b)."""
-    # Evento 1: Origen (ej: usuario sube video)
-    evento1 = EventEnvelope(type="video.uploaded", correlationId="flujo-123")
-    
-    # Evento 2: Consecuencia del evento 1 (ej: video procesado)
-    evento2 = EventEnvelope.create_child_from(evento1, "video.processed")
-    
-    # Evento 3: Consecuencia del evento 2 (ej: notificación enviada)
-    evento3 = EventEnvelope.create_child_from(evento2, "notification.sent")
-    
-    # Verificaciones del flujo
-    assert evento1.correlationId == "flujo-123"
+def test_envelope_ignora_campos_nuevos_forward_compatibility():
+    values = valid_envelope_data()
+    values["version"] = 2
+    values["newField"] = "future"
+    evento = EventEnvelope.model_validate(values)
+
+    assert evento.version == 2
+    assert not hasattr(evento, "newField")
+
+
+def test_envelope_propaga_correlation_y_causation():
+    evento1 = EventEnvelope(**valid_envelope_data())
+    evento2 = EventEnvelope.create_child_from(evento1, "m1.video.processed")
+    evento3 = EventEnvelope.create_child_from(evento2, "m4.team.notified")
+
     assert evento1.causationId is None
-    
-    assert evento2.correlationId == "flujo-123"
+    assert evento2.correlationId == evento1.correlationId
     assert evento2.causationId == evento1.id
-    
-    assert evento3.correlationId == "flujo-123"
-    assert evento3.causationId == evento2.id
+    assert evento3.correlationId == evento1.correlationId
+    assert evento3.causationId == evento2.id
+    assert uuid.UUID(evento2.id)

@@ -12,10 +12,15 @@ Casos que se cubren:
   1. Evento NUEVO → handler ejecutado 1 vez, commit DESPUÉS del handler y ANTES del ACK.
   2. Evento DUPLICADO → handler NO ejecutado, ACK inmediato, sin retry/NACK.
   3. Secuencia mixta → A, A, B, A → handler invocado exactamente 2 veces (A y B).
+<<<<<<< Updated upstream
   4. Handler que falla → rollback de `claim_event` (no marca procesado), enrutamiento
      vía `route_failed_message` (retry con backoff / DLQ), sin NACK silencioso, y
      reintento posterior procesa el evento con éxito (cero pérdida de mensajes).
   5. Preservación de nombre/docstring (`functools.wraps`).
+=======
+  4. Handler que falla → se elimina el registro y se enruta a retry/DLQ.
+  5. Preservación de nombre/docstring (functools.wraps).
+>>>>>>> Stashed changes
   6. ValueError al crear middleware con consumer_id vacío.
   7. Mismo event_id, distintos consumer_id → independiente para cada consumidor.
   8. Firmas de 1 y 2 parámetros y decorador `@idempotent_handler`.
@@ -38,8 +43,12 @@ from reliability import DLQ_EXCHANGE, RETRY_EXCHANGE
 def _make_envelope(event_id: str = "evt-001") -> EventEnvelope:
     """Construye un EventEnvelope con un ID predecible para pruebas."""
     env = EventEnvelope(
+        id="550e8400-e29b-41d4-a716-446655440020",
         type="m1.video.uploaded",
-        correlationId="saga-test-001",
+        version=1,
+        timestamp="2026-01-01T00:00:00Z",
+        correlationId="550e8400-e29b-41d4-a716-446655440021",
+        source="module-1",
         payload={"contentId": "vid_abc"},
     )
     object.__setattr__(env, "id", event_id)
@@ -244,6 +253,7 @@ class TestSecuenciaMixta:
 # ─── Tests de handler que falla (fix/idempotency-retry-loss) ──────────────────
 
 class TestHandlerFalla:
+<<<<<<< Updated upstream
     """
     Si la lógica de negocio lanza una excepción:
       - La transacción de idempotencia hace ROLLBACK (el evento NO queda marcado).
@@ -257,6 +267,20 @@ class TestHandlerFalla:
         """Ante fallo del handler: rollback en BD, enrutamiento a retry y sin NACK."""
         tx_log = []
 
+=======
+    """Un handler fallido se desregistra y enruta a retry/DLQ."""
+
+    @patch("idempotency.try_register_event", return_value=True)
+    @patch("idempotency.remove_processed_event")
+    @patch("idempotency.route_failed_message")
+    def test_fallo_limpia_idempotencia_y_enruta_mensaje(
+        self, mock_route, mock_remove, mock_register
+    ):
+        """
+        Un fallo no debe quedar marcado como procesado y conserva el mensaje
+        original para aplicar el contrato de reintentos/DLQ.
+        """
+>>>>>>> Stashed changes
         def mi_handler_roto(envelope):
             tx_log.append("handler")
             raise RuntimeError("Error transitorio de negocio")
@@ -265,6 +289,7 @@ class TestHandlerFalla:
         channel = _make_channel()
         method = _make_method(delivery_tag=55)
         properties = MagicMock(headers={"x-death": []})
+<<<<<<< Updated upstream
         body = b'{"id":"evt-001"}'
 
         with patch("idempotency.claim_event", side_effect=_make_claim_mock(True, tx_log)):
@@ -282,6 +307,30 @@ class TestHandlerFalla:
         """Al agotar intentos (x-death=2), hace rollback y envía el mensaje a DLQ."""
         tx_log = []
 
+=======
+        body = b'{"type":"m1.video.uploaded"}'
+
+        wrapped(_make_envelope(), channel, method, properties, body)
+
+        mock_remove.assert_called_once_with("q.m4.experience", "evt-001")
+        mock_route.assert_called_once()
+        assert mock_route.call_args.args[:5] == (
+            channel,
+            "q.m4.experience",
+            method,
+            properties,
+            body,
+        )
+        channel.basic_nack.assert_not_called()
+
+    @patch("idempotency.try_register_event", return_value=True)
+    @patch("idempotency.remove_processed_event")
+    @patch("idempotency.route_failed_message")
+    def test_ack_no_se_llama_si_handler_falla(
+        self, mock_route, mock_remove, mock_register
+    ):
+        """Si el handler falla, el middleware delega el ACK al router de fallos."""
+>>>>>>> Stashed changes
         def mi_handler_roto(envelope):
             tx_log.append("handler")
             raise ValueError("Error persistente")
@@ -297,6 +346,7 @@ class TestHandlerFalla:
         with patch("idempotency.claim_event", side_effect=_make_claim_mock(True, tx_log)):
             wrapped(_make_envelope("evt-dlq"), channel, method, properties, body)
 
+<<<<<<< Updated upstream
         assert tx_log == ["claim", "handler", "rollback"]
         channel.basic_nack.assert_not_called()
         channel.basic_publish.assert_called_once()
@@ -358,6 +408,15 @@ class TestHandlerFalla:
 
     def test_excepcion_no_se_propaga_al_llamador(self):
         """El middleware captura la excepción del handler y la enruta sin derribar el worker."""
+=======
+    @patch("idempotency.try_register_event", return_value=True)
+    @patch("idempotency.remove_processed_event")
+    @patch("idempotency.route_failed_message")
+    def test_excepcion_no_se_propaga_al_llamador(
+        self, mock_route, mock_remove, mock_register
+    ):
+        """El middleware absorbe la excepción del handler; el consumidor no debe caerse."""
+>>>>>>> Stashed changes
         def mi_handler_roto(envelope):
             raise Exception("Error catastrófico simulado")
 
