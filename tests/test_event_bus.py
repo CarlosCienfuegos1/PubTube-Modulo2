@@ -413,7 +413,7 @@ class TestSubscribeEvents:
         mock_bc.return_value = mock_conn
 
         evento = EventEnvelope(
-            id="550e8400-e29b-41d4-a716-446655440010",
+            id="550e8400-e29b-41d4-a716-446655440012",
             type="m1.video.uploaded",
             version=1,
             timestamp="2026-01-01T00:00:00Z",

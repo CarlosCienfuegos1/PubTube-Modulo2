@@ -51,8 +51,6 @@ import psycopg
 import psycopg.errors
 from reliability import route_failed_message
 
-from reliability import route_failed_message
-
 logger = logging.getLogger(__name__)
 
 
