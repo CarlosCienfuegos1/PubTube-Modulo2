@@ -8,7 +8,9 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+env:
+  M2_IMAGE: ghcr.io/carloscienfuegos1/pubtube-modulo2
 
 jobs:
   saga-tests:
@@ -181,34 +183,6 @@ jobs:
             --header "X-Correlation-Id: module-ci-${GITHUB_RUN_ID}" \
             "http://127.0.0.1:8000$GATEWAY_SMOKE_PATH" --output /dev/null
 
-      - name: Log in to GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up QEMU
-        if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
-        uses: docker/setup-buildx-action@v3
-
-      - name: Publish module image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
-        shell: bash
-        run: |
-          set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:develop"
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --tag "$image" \
-            --push .
-
       - name: Show containers and logs on failure
         if: failure()
         run: |
@@ -221,3 +195,108 @@ jobs:
         run: |
           docker rm --force module-under-test gateway-under-test || true
           docker network rm module-gateway-integration || true
+
+  publish-candidate:
+    name: Publish candidate to GHCR by digest
+    if: github.repository == 'CarlosCienfuegos1/PubTube-Modulo2' && github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    needs: [saga-tests, gateway-integration]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish AMD64 and ARM64 candidate
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ env.M2_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+  verify-published-image:
+    name: Smoke-test GHCR image (${{ matrix.arch }})
+    needs: publish-candidate
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      M2_DIGEST: ${{ needs.publish-candidate.outputs.digest }}
+      M2_ARCH: ${{ matrix.arch }}
+      M2_REVISION: ${{ github.sha }}
+      M2_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull candidate from GHCR and verify artifact, API and Event Store
+        run: |
+          set -euo pipefail
+          [[ "$M2_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          export M2_IMAGE_REF="$M2_IMAGE@$M2_DIGEST"
+          docker pull --platform "linux/$M2_ARCH" "$M2_IMAGE_REF"
+          bash .github/ci/smoke-image.sh
+
+  promote-develop:
+    name: Promote verified digest to develop
+    if: github.repository == 'CarlosCienfuegos1/PubTube-Modulo2' && github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    needs: [publish-candidate, verify-published-image]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: m2-ghcr-develop
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the verified index if this commit is still current
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.publish-candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/develop" --jq .object.sha)"
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "::notice::develop advanced to $current. Leaving the published tag untouched."
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$M2_IMAGE:develop" "$M2_IMAGE@$DIGEST"
+          actual="$(docker buildx imagetools inspect "$M2_IMAGE:develop" --format '{{.Manifest.Digest}}')"
+          [[ "$actual" == "$DIGEST" ]]
+          printf 'Image: `%s:develop`\n\nCommit: `%s`\n\nIndex: `%s@%s`\n' \
+            "$M2_IMAGE" "$GITHUB_SHA" "$M2_IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
