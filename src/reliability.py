@@ -28,10 +28,11 @@ def delivery_attempt(properties: Any, queue: str) -> int:
     """Devuelve el número de entrega actual usando el header AMQP x-death."""
     headers = getattr(properties, "headers", None) or {}
     deaths = headers.get("x-death", [])
+    retry_queue = retry_queue_name(queue)
     retries = sum(
         int(death.get("count", 0))
         for death in deaths
-        if death.get("queue") == queue
+        if death.get("queue") in (queue, retry_queue)
     )
     return retries + 1
 
@@ -76,11 +77,13 @@ def route_failed_message(channel: Any, queue: str, method: Any, properties: Any,
         exhausted = False
         logger.warning("Reintentando mensaje %d/%d en %sms (cola=%s): %s", attempt, MAX_DELIVERY_ATTEMPTS, expiration, queue, error)
 
+    channel.confirm_delivery()
     channel.basic_publish(
         exchange=destination,
         routing_key=routing_key,
         body=body,
         properties=_copy_properties(properties, expiration=expiration),
+        mandatory=True,
     )
     channel.basic_ack(delivery_tag=method.delivery_tag)
     return exhausted

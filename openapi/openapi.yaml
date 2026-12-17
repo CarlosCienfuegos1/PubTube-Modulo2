@@ -16,8 +16,6 @@ servers:
     description: Servidor local de desarrollo (ejecución directa con Uvicorn)
   - url: http://localhost:8002
     description: Servidor en contenedor Docker / entorno de integración CI
-  - url: http://localhost:8000/api
-    description: Acceso a través de PubTube API Gateway (Módulo 4)
 
 tags:
   - name: Health
@@ -26,6 +24,42 @@ tags:
     description: Auditoría y trazabilidad cronológica de eventos por saga
 
 paths:
+  /events:
+    get:
+      tags:
+        - Traceability
+      summary: Consultar todos los eventos, opcionalmente filtrados por correlationId
+      operationId: queryEvents
+      parameters:
+        - name: correlationId
+          in: query
+          required: false
+          description: Identificador UUID de correlación para filtrar los eventos.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Eventos encontrados.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StoredEvent'
+        '400':
+          description: El correlationId no tiene formato UUID válido.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Error interno al consultar el Event Store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /health:
     get:
       tags:
@@ -128,13 +162,13 @@ paths:
                       visibility: "public"
                     received_at: "2026-10-19T22:01:01.456789Z"
         '400':
-          description: Solicitud inválida por correlationId ausente o compuesto únicamente de espacios en blanco.
+          description: Solicitud inválida porque el correlationId está vacío o no tiene formato UUID válido.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
               example:
-                detail: "'correlation_id' es obligatorio y no puede estar vacío."
+                detail: "'correlation_id' debe tener formato UUID válido."
         '404':
           description: No existen eventos asociados al correlationId solicitado.
           content:
@@ -167,7 +201,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TraceabilityResponse'
         '400':
-          description: Solicitud inválida por correlationId ausente o en blanco.
+          description: Solicitud inválida porque el correlationId está vacío o no tiene formato UUID válido.
           content:
             application/json:
               schema:
@@ -194,6 +228,7 @@ components:
       description: Identificador único de correlación (correlationId) asignado al inicio de la saga.
       schema:
         type: string
+        format: uuid
       example: "550e8400-e29b-41d4-a716-446655440000"
 
   schemas:

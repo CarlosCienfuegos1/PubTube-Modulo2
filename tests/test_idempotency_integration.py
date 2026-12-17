@@ -16,6 +16,7 @@ Incluye:
 Correr con:
     pytest tests/test_idempotency_integration.py -v
 """
+import time
 import uuid
 import threading
 import concurrent.futures
@@ -32,6 +33,19 @@ from idempotency import (
     make_idempotent_middleware,
     idempotent_handler,
 )
+from reliability import DLQ_EXCHANGE, RETRY_EXCHANGE
+
+
+def _make_envelope(event_id: str, payload: dict) -> EventEnvelope:
+    return EventEnvelope(
+        id=event_id,
+        type="m1.video.uploaded",
+        version=1,
+        timestamp="2026-01-01T00:00:00Z",
+        correlationId=str(uuid.uuid4()),
+        source="module-1",
+        payload=payload,
+    )
 
 
 # ─── Fixture de conexion ──────────────────────────────────────────────────────
@@ -347,12 +361,7 @@ class TestMiddlewareIntegracionReentrega:
 
         wrapped = make_idempotent_middleware(consumer_id, mi_handler)
 
-        envelope = EventEnvelope(
-            type="m1.video.uploaded",
-            correlationId="saga-integ-001",
-            payload={"contentId": "video_123"},
-        )
-        object.__setattr__(envelope, "id", event_id)
+        envelope = _make_envelope(event_id, {"contentId": "video_123"})
 
         channel = MagicMock()
         method_1 = MagicMock()
@@ -393,12 +402,7 @@ class TestMiddlewareIntegracionReentrega:
             nonlocal contador
             contador += 1
 
-        envelope = EventEnvelope(
-            type="m1.video.uploaded",
-            correlationId="saga-integ-002",
-            payload={"contentId": "video_456"},
-        )
-        object.__setattr__(envelope, "id", event_id)
+        envelope = _make_envelope(event_id, {"contentId": "video_456"})
 
         channel = MagicMock()
         method = MagicMock()
@@ -412,5 +416,154 @@ class TestMiddlewareIntegracionReentrega:
         # Entrega 2 (reentrega forzada)
         mi_handler(envelope, channel, method)
         assert contador == 1  # No subió el contador!
+        assert _contar_registros(event_id, consumer_id) == 1
+
+    def test_fallo_en_handler_no_marca_procesado_y_reintento_se_ejecuta(self):
+        """
+        Regresión crítica (fix/idempotency-retry-loss):
+        1. Entrega 1: handler falla -> ROLLBACK en PostgreSQL (0 filas), enrutado a
+           RETRY_EXCHANGE sin NACK silencioso.
+        2. Entrega 2 (reintento): handler tiene éxito -> COMMIT (1 fila) y ACK.
+        3. Entrega 3 (duplicado tras éxito): handler NO vuelve a ejecutarse y ACK.
+        """
+        event_id = str(uuid.uuid4())
+        consumer_id = "q.m4.experience"
+        intentos = []
+
+        def handler_intermitente(envelope):
+            intentos.append(envelope.id)
+            if len(intentos) == 1:
+                raise RuntimeError("Fallo transitorio en entrega 1")
+
+        wrapped = make_idempotent_middleware(consumer_id, handler_intermitente)
+
+        envelope = _make_envelope(event_id, {"contentId": "video_retry"})
+        body = envelope.serialize().encode("utf-8")
+
+        # ── Entrega 1: falla ──
+        channel = MagicMock()
+        props_1 = MagicMock(headers={"x-death": []})
+        wrapped(envelope, channel, MagicMock(delivery_tag=301), props_1, body)
+
+        assert len(intentos) == 1
+        assert _contar_registros(event_id, consumer_id) == 0, (
+            "Un evento cuyo handler falló NO debe quedar registrado en processed_events."
+        )
+        channel.basic_nack.assert_not_called()
+        channel.basic_publish.assert_called_once()
+        assert channel.basic_publish.call_args.kwargs["exchange"] == RETRY_EXCHANGE
+        channel.basic_ack.assert_called_once_with(delivery_tag=301)
+
+        # ── Entrega 2: reintento exitoso ──
+        channel.reset_mock()
+        props_2 = MagicMock(headers={"x-death": [{"queue": consumer_id, "count": 1}]})
+        wrapped(envelope, channel, MagicMock(delivery_tag=302), props_2, body)
+
+        assert len(intentos) == 2
+        assert _contar_registros(event_id, consumer_id) == 1
+        channel.basic_publish.assert_not_called()
+        channel.basic_ack.assert_called_once_with(delivery_tag=302)
+
+        # ── Entrega 3: duplicado posterior al éxito ──
+        channel.reset_mock()
+        wrapped(envelope, channel, MagicMock(delivery_tag=303), props_2, body)
+
+        assert len(intentos) == 2
+        assert _contar_registros(event_id, consumer_id) == 1
+        channel.basic_ack.assert_called_once_with(delivery_tag=303)
+
+    def test_fallo_persistente_enruta_a_dlq_sin_marcar_procesado(self):
+        """
+        Cuando se agotan los intentos (x-death=2), el evento se envía a DLQ
+        y NO queda marcado en processed_events, permitiendo un replay posterior.
+        """
+        event_id = str(uuid.uuid4())
+        consumer_id = "q.m4.experience"
+
+        def handler_roto(envelope):
+            raise RuntimeError("Error persistente")
+
+        wrapped = make_idempotent_middleware(consumer_id, handler_roto)
+        envelope = _make_envelope(event_id, {"contentId": "video_dlq"})
+        body = envelope.serialize().encode("utf-8")
+
+        channel = MagicMock()
+        props = MagicMock(headers={"x-death": [{"queue": consumer_id, "count": 2}]})
+        wrapped(envelope, channel, MagicMock(delivery_tag=401), props, body)
+
+        assert _contar_registros(event_id, consumer_id) == 0
+        channel.basic_nack.assert_not_called()
+        channel.basic_publish.assert_called_once()
+        assert channel.basic_publish.call_args.kwargs["exchange"] == DLQ_EXCHANGE
+        channel.basic_ack.assert_called_once_with(delivery_tag=401)
+
+    def test_concurrencia_middleware_ejecuta_handler_solo_una_vez(self):
+        """
+        Con múltiples hilos entregando el mismo evento simultáneamente mientras el
+        handler está en ejecución, el lock transaccional de PostgreSQL serializa
+        los hilos y el handler se ejecuta exactamente UNA vez.
+        """
+        N = 5
+        event_id = str(uuid.uuid4())
+        consumer_id = "q.m4.experience"
+        ejecuciones = []
+        lock = threading.Lock()
+
+        def handler_lento(envelope):
+            time.sleep(0.05)
+            with lock:
+                ejecuciones.append(envelope.id)
+
+        wrapped = make_idempotent_middleware(consumer_id, handler_lento)
+        envelope = _make_envelope(event_id, {"contentId": "video_conc"})
+
+        barrier = threading.Barrier(N)
+
+        def worker(idx: int):
+            barrier.wait()
+            wrapped(envelope, MagicMock(), MagicMock(delivery_tag=500 + idx))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=N) as ex:
+            futures = [ex.submit(worker, i) for i in range(N)]
+            for f in futures:
+                f.result()
+
+        assert len(ejecuciones) == 1
+        assert _contar_registros(event_id, consumer_id) == 1
+
+    def test_concurrencia_middleware_segundo_hilo_procesa_si_primero_falla(self):
+        """
+        Si 2 hilos llegan en paralelo y el primero falla (haciendo ROLLBACK),
+        el segundo hilo se desbloquea del lock de PK, ejecuta el handler con éxito
+        y confirma la fila en PostgreSQL.
+        """
+        event_id = str(uuid.uuid4())
+        consumer_id = "q.m4.experience"
+        intentos = []
+        lock = threading.Lock()
+
+        def handler_falla_primero(envelope):
+            with lock:
+                intentos.append(envelope.id)
+                es_primero = len(intentos) == 1
+            time.sleep(0.05)
+            if es_primero:
+                raise RuntimeError("Fallo del primer hilo")
+
+        wrapped = make_idempotent_middleware(consumer_id, handler_falla_primero)
+        envelope = _make_envelope(event_id, {"contentId": "video_conc_fail"})
+
+        barrier = threading.Barrier(2)
+
+        def worker(idx: int):
+            barrier.wait()
+            wrapped(envelope, MagicMock(), MagicMock(delivery_tag=600 + idx))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futures = [ex.submit(worker, i) for i in range(2)]
+            for f in futures:
+                f.result()
+
+        assert len(intentos) == 2
         assert _contar_registros(event_id, consumer_id) == 1
 

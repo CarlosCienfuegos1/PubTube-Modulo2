@@ -31,6 +31,8 @@ Abre el archivo `.env` que se acaba de crear y reemplaza los valores de `RABBITM
 
 > **Nota (Windows):** si tienes problemas de conexión a `localhost` (por ejemplo, la conexión a Postgres se queda "colgada"), reemplaza `RABBITMQ_HOST` y `POSTGRES_HOST` por `127.0.0.1` en tu `.env`. Esto evita que la resolución de `localhost` intente primero IPv6 (`::1`), que Docker Desktop no expone.
 
+> **M1 ejecutándose en un contenedor separado:** si M1 está en Docker pero RabbitMQ y PostgreSQL se publican desde este proyecto hacia el host, configura sus hosts como `host.docker.internal` (puertos `5672` y `5432`). `localhost` dentro del contenedor apunta al propio contenedor. Si M1 comparte la red de este `docker compose`, utiliza los nombres de servicio `rabbitmq` y `postgres`.
+
 ### 2. Levantar la Infraestructura (RabbitMQ + PostgreSQL)
 Inicia los contenedores en segundo plano:
 ```bash
@@ -98,6 +100,51 @@ docker exec -it pubtube-postgres psql -U <tu_usuario_postgres> -d <tu_db>
 SELECT type, correlation_id, received_at FROM events ORDER BY received_at;
 ```
 
+## Saga de publicación (US-B7)
+
+La Saga se implementa en los siguientes componentes:
+
+```text
+src/
+  saga.py                 # estados, transiciones, historial y compensación
+  saga_store.py           # persistencia PostgreSQL en saga_instances
+  saga_orchestrator.py    # coordinación de eventos y publicación de comandos
+  saga_worker.py          # consumidor RabbitMQ y scheduler de timeouts
+tests/
+  test_saga.py
+  test_saga_integration.py
+```
+
+El worker consume `q.m2.saga` y conserva el `correlationId` del envelope en
+todas las transiciones y eventos derivados. El flujo es:
+
+`m3.publish.scheduled` -> `m2.publish.execute` ->
+`m3.publish.completed` -> `m2.notify.requested` ->
+`m4.team.notified` -> `COMPLETED`.
+
+Un `m3.publish.failed` reintenta `m2.publish.execute`; un `m4.notify.failed`
+o un timeout reintenta el paso de notificación. Al agotar los intentos, la Saga
+publica `m2.publish.rollback` y pasa a `FAILED`. El timeout por paso se configura con
+`SAGA_STEP_TIMEOUT_SECONDS` (por defecto, 300 segundos). Los fallos
+transitorios y timeouts reintentan cada paso hasta `SAGA_MAX_STEP_RETRIES`
+(por defecto, 2); luego se emite el rollback. La tabla
+`saga_instances` se crea automáticamente al iniciar el worker; contiene el
+estado actual, deadline, contenido, el payload original de `m3.publish.completed`,
+el `pending_notification_id`, intentos y el historial JSONB de transiciones.
+
+La Saga genera `notificationId` con UUIDv5 de forma determinista a partir de
+`correlationId`, `contentId` y `publish.completed`. Todos los reintentos y
+timeouts reutilizan ese mismo ID y el payload original de publicación. M4 debe
+copiar `notificationId` en `m4.team.notified` o `m4.notify.failed`; una respuesta
+con un ID distinto se ignora.
+
+Para levantar el worker junto con las dependencias:
+
+```bash
+docker compose up -d
+docker compose logs -f saga-worker
+```
+
 ## Arquitectura de Mensajería y Catálogo de Eventos
 
 ### Convención de Routing Keys
@@ -113,12 +160,20 @@ Todas las routing keys del sistema siguen estrictamente la convención jerárqui
 
 | Evento (Routing Key) | Emisor (Publicador) | Payload Principal (Campos Clave) | Consumidores Principales | Descripción de Negocio |
 | :--- | :---: | :--- | :---: | :--- |
-| **`m1.video.uploaded`** | M1 (Contenidos) | `contentId, checksum, storageUrl` | M2 (Event Store), M4 (Panel UX) | Se emite cuando un nuevo video ha sido subido e ingresado con éxito en el object storage. |
+| **`m1.video.uploaded`** | M1 (Contenidos) | `contentId, checksum, storageUrl`; opcionales: `sizeBytes, uploadedAt, status, description` | M2 (Event Store), M4 (Panel UX) | Se emite cuando un nuevo video ha sido subido e ingresado con éxito en el object storage. |
+| **`m1.video.published`** | M1 (Contenidos) | `contentId` y metadatos de publicación | M2 (Event Store) | Se conserva en el historial; solo llega al Event Store mediante el binding `#`, no tiene binding a una cola de consumidor. |
 | **`m1.metadata.updated`** | M1 (Contenidos) | `contentId, version, title, tags, visibility` | M2 (Event Store), M3 (Scheduler), M4 (Panel UX) | Se emite al modificar los metadatos de un video, gatillando el registro de tareas en el planificador. |
 | **`m3.publish.scheduled`** | M3 (Publicación) | `contentId, scheduleAt, timezone` | M2 (Event Store), M4 (Panel UX) | Se emite cuando se ha planificado exitosamente una fecha y hora de salida de video. |
-| **`m3.publish.completed`** | M3 (Publicación) | `contentId, youtubeVideoId, publishedAt` | M2 (Event Store), M1 (Contenidos), M4 (Panel UX) | Se emite inmediatamente después de que el video es publicado en la API oficial de YouTube. |
-| **`m3.publish.failed`** | M3 (Publicación) | `contentId, errorCode, attempt, reason` | M2 (Event Store), M4 (Panel UX) | Se emite cuando la publicación falla definitivamente tras agotar reintentos (ej. falta de cuotas o credenciales caídas). |
-| **`m4.team.notified`** | M4 (Experiencia) | `channel, recipients, subject, body` | M2 (Event Store / Orquestador) | Se emite para solicitar o registrar el envío de una notificación al equipo sobre el estado de un video o evento del sistema. |
+| **`m3.publish.completed`** | M3 (Publicación) | `contentId, youtubeVideoId, publishedAt` | M2 (Event Store y Saga), M1 (Contenidos), M4 (Panel UX) | Se emite inmediatamente después de que el video es publicado en la API oficial de YouTube. |
+| **`m3.publish.failed`** | M3 (Publicación) | `contentId, errorCode, attempt, reason` | M2 (Event Store y Saga), M4 (Panel UX) | Informa un fallo de publicación que procesa la Saga. |
+| **`m2.publish.execute`** | M2 (Saga) | `contentId` y datos del paso de publicación; en reintentos incluye `attempt` y `retry` | M3 (`q.m3.publish`) | Comando para ejecutar o reintentar la publicación. |
+| **`m2.notify.requested`** | M2 (Saga) | `notificationId, contentId, reason, attempt, publication` | M4 (`q.m4.notifications`) | Solicita notificar la publicación completada. `reason` vale `publish.completed`; el ID y `publication` se conservan en reintentos. |
+| **`m2.publish.rollback`** | M2 (Saga) | `contentId, failedState, reason` | M1 (`q.m1.content`) | Comando de compensación publicado al agotarse los reintentos de la Saga. |
+| **`m4.team.notified`** | M4 (Experiencia) | `notificationId` y, opcionalmente, `contentId, reason, attempt, status` | M2 (Event Store y Saga) | Confirma el envío. No incluye `recipients`, `subject` ni `body`. |
+| **`m4.notify.failed`** | M4 (Experiencia) | `notificationId` y datos del fallo | M2 (Event Store y Saga) | Informa que no se pudo enviar la notificación; la Saga valida el ID antes de reintentar. |
+
+En `m1.video.uploaded`, `sizeBytes`, `uploadedAt`, `status` y `description`
+son campos opcionales del payload; `contentId` identifica el contenido.
 
 ### Topología de Colas por Consumidor y Bindings
 
@@ -126,10 +181,41 @@ El broker dispone del Exchange principal de tipo **Topic** denominado **`pubtube
 
 | Cola (Buzón de Consumidor) | Consumidor | Eventos Vinculados (Bindings) | Propósito de Integración |
 | :--- | :---: | :--- | :--- |
-| **`q.m1.content`** | Módulo 1 | `m3.publish.completed` | Notificar al módulo de contenidos que la publicación en YouTube finalizó. |
-| **`q.m3.publish`** | Módulo 3 | `m1.metadata.updated` | Disparar la planificación o preparación de publicación ante cambios de metadatos. |
-| **`q.m4.experience`** | Módulo 4 | `m1.video.uploaded`<br>`m1.metadata.updated`<br>`m3.publish.scheduled`<br>`m3.publish.completed`<br>`m3.publish.failed`<br>`m4.team.notified` | Actualizar el estado visual en el panel de usuario/equipo y disparar alertas. |
-| **`q.m2.event_store`** | Módulo 2 | `#` *(todos los eventos)* | Auditoría global, almacenamiento histórico de eventos y orquestación de Sagas. |
+| **`q.m1.content`** | Módulo 1 | `m3.publish.completed`, `m2.publish.rollback` | Actualizar el contenido tras publicar y ejecutar compensaciones de Saga. |
+| **`q.m3.publish`** | Módulo 3 | `m1.metadata.updated`, `m2.publish.execute` | Disparar la planificación o ejecutar el comando de publicación de la Saga. |
+| **`q.m4.experience`** | Módulo 4 | `m1.video.uploaded`<br>`m1.metadata.updated`<br>`m3.publish.scheduled`<br>`m3.publish.completed`<br>`m3.publish.failed` | Actualizar el estado visual en el panel de usuario/equipo. |
+| **`q.m4.notifications`** | Módulo 4 | `m2.notify.requested` | Enviar las notificaciones solicitadas por la Saga; cuenta con sus propias colas retry y DLQ. |
+| **`q.m2.saga`** | Módulo 2 | `m3.publish.scheduled`, `m3.publish.completed`, `m3.publish.failed`, `m4.team.notified`, `m4.notify.failed` | Orquestar estados, reintentos y compensaciones. |
+| **`q.m2.event_store`** | Módulo 2 | `#` *(todos los eventos)* | Auditoría global y almacenamiento histórico de eventos. |
+
+El evento `m1.video.published` no tiene binding a `q.m1.content` ni a otras
+colas de negocio: queda registrado únicamente en `q.m2.event_store` por el
+binding global `#`.
+
+## Contratos OpenAPI y eventos
+
+La especificación estable de la API está en [`docs/openapi.json`](docs/openapi.json) y
+describe `GET /events`, `GET /events/{correlationId}`, sus respuestas y los estados
+`200`, `400`, `404` y `500`. `correlationId` debe ser un UUID válido; un valor
+malformado se rechaza con HTTP `400` antes de consultar la base de datos. FastAPI también expone la especificación generada en
+`/openapi.json` al ejecutar la API.
+
+El contrato JSON Schema del envelope v1 está en
+[`schemas/event-envelope.json`](schemas/event-envelope.json). Tanto
+`publish_event` como el consumidor validan el envelope completo antes de publicar o
+entregar el evento al callback. `id`, `type`, `version`, `timestamp`,
+`correlationId`, `source` y `payload` son obligatorios; `id`, `correlationId` y
+`causationId` (si existe) deben tener formato UUID. La versión actualmente
+compatible es `1`.
+
+Para ejecutar solo la suite de contratos localmente:
+
+```bash
+python -m pytest tests/test_contracts.py -v
+```
+
+La misma suite se ejecuta automáticamente en GitHub Actions después de instalar
+`requirements.txt`.
 
 ## Event Store (Persistencia en PostgreSQL)
 
@@ -148,23 +234,30 @@ El Event Store persiste **todos** los eventos que circulan por `pubtube.events` 
 | `payload` | `JSONB` | Cuerpo del evento. |
 | `received_at` | `TIMESTAMPTZ` | Timestamp real de cuándo el Event Store lo persistió (no confundir con `timestamp`, que es de creación). |
 
-El consumidor (`src/event_store_consumer.py`) usa **ack manual** y una política de entrega confiable: un fallo se publica en la cola de retry con backoff de 1s, 2s y 4s; al agotar 3 intentos se envía a `q.m2.event_store.dlq`. La misma política aplica a las colas de M1, M3 y M4.
+El consumidor (`src/event_store_consumer.py`) utiliza el bucle de reconexión del SDK y declara la topología al iniciar. Ante un fallo, el mensaje se mueve a retry o a DLQ según la política común descrita a continuación.
 
 ### DLQ, reintentos e inspección
 
-RabbitMQ declara un exchange de retry (`pubtube.events.retry`) y un exchange DLQ (`pubtube.events.dlq`). Cada cola principal tiene una cola `.retry` durable con TTL máximo de 30s y una cola `.dlq` durable. El SDK usa el header `x-death` para contar entregas, conserva los headers del mensaje y calcula un backoff exponencial limitado; después de 3 entregas confirma el original solo cuando la copia fue publicada en la DLQ.
+RabbitMQ declara un exchange de retry (`pubtube.events.retry`) y un exchange DLQ (`pubtube.events.dlq`). Cada cola principal tiene una cola `.retry` durable con TTL máximo de 30 segundos y una cola `.dlq` durable. Esta regla es agnóstica al lenguaje y al SDK, y debe replicarse igual en cualquier consumidor (incluido M1 en Node.js):
+
+1. Para una cola principal `Q`, calcula `deliveryAttempt = 1 + suma(x-death.count)` de **todas** las entradas de `x-death` cuyo `queue` sea `Q` o `Q.retry`. No se debe contar solo la entrada más reciente ni solo la cola principal.
+2. Si el intento es menor que `3`, publica la copia a `pubtube.events.retry` con routing key `Q`. La cola `Q.retry` la retiene según el TTL (la demora solicitada por mensaje crece exponencialmente desde 1 s y queda limitada por 30 s) y luego la devuelve a `Q` mediante el exchange por defecto.
+3. Si el intento es `3` o mayor, publica a `pubtube.events.dlq` con routing key `Q`.
+4. Publica de forma durable y obligatoria con publisher confirms. Solo después de que RabbitMQ confirme que la copia quedó enrutada se confirma (`ACK`) el mensaje original. Si la publicación no se confirma o no tiene destino, el original no se confirma.
+
+Esta cuenta incluye las muertes tanto en `Q` como en `Q.retry`, porque RabbitMQ puede registrar el retorno por TTL en la cola de retry; los contadores pueden estar en entradas distintas de `x-death`. Cada cola oficial (incluida `q.m4.notifications`) tiene su propia pareja `.retry`/`.dlq`; la misma regla se aplica a `q.m1.content`.
 
 Para registrar fallos críticos y revisar mensajes:
 ```bash
 python src/dlq_inspector.py q.m4.experience
 ```
 
-Para reprocesarlos manualmente hacia `pubtube.events`:
+Para reprocesarlos manualmente hacia `pubtube.events`, se usa `envelope.type` o el header `x-original-routing-key` (nunca el routing key de entrega de la DLQ):
 ```bash
 python src/dlq_inspector.py q.m4.experience --reprocess
 ```
 
-También pueden inspeccionarse y publicarse desde la pestaña **Queues** de RabbitMQ Management (`http://127.0.0.1:15672`). Al cambiar una cola existente a esta topología, recrea el volumen de RabbitMQ (`docker compose down -v`) antes de levantarlo de nuevo, porque RabbitMQ no permite modificar argumentos de una cola ya creada.
+También pueden inspeccionarse y publicarse desde la pestaña **Queues** de RabbitMQ Management (`http://127.0.0.1:15672`). El inspector confirma el mensaje de la DLQ solo después de confirmar el replay; si el envelope es inválido, conserva el mensaje en la DLQ. Al cambiar una cola existente a esta topología, recrea el volumen de RabbitMQ (`docker compose down -v`) antes de levantarlo de nuevo, porque RabbitMQ no permite modificar argumentos de una cola ya creada.
 
 ## Estructura del Proyecto
 - `src/event_bus.py`: **SDK interno de pub/sub** con reconexión automática (US-B1b).
@@ -175,6 +268,7 @@ También pueden inspeccionarse y publicarse desde la pestaña **Queues** de Rabb
 - `src/setup_rabbitmq.py`: Script declarativo de topología (Exchanges, Colas, Bindings).
 - `rabbitmq/`: Definiciones de infraestructura (`definitions.json`, `rabbitmq.conf`, `entrypoint.sh`).
 - `schemas/`: JSON Schema oficial del `EventEnvelope`.
+- `docs/openapi.json`: contrato OpenAPI para los endpoints de Event Store.
 - `tests/`: Batería de pruebas unitarias y de integración.
 - `ADR/`: Architecture Decision Records con el historial de decisiones técnicas tomadas.
 - `ROLES.md`: Definición del equipo Scrum encargado de este módulo.

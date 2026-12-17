@@ -30,7 +30,12 @@ from event_bus import (
     INITIAL_BACKOFF,
 )
 from envelope import EventEnvelope
-from reliability import DLQ_EXCHANGE, RETRY_EXCHANGE, route_failed_message
+from reliability import (
+    DLQ_EXCHANGE,
+    RETRY_EXCHANGE,
+    delivery_attempt,
+    route_failed_message,
+)
 
 
 # ─── Fixtures reutilizables ───────────────────────────────────────────────────
@@ -75,19 +80,22 @@ class TestPublishEvent:
         envelope = publish_event(
             routing_key="m1.video.uploaded",
             payload={"contentId": "abc123"},
-            correlation_id="saga-001",
+            correlation_id="550e8400-e29b-41d4-a716-446655440001",
+            source="module-1",
         )
 
         assert isinstance(envelope, EventEnvelope)
         assert envelope.type == "m1.video.uploaded"
         assert envelope.payload == {"contentId": "abc123"}
-        assert envelope.correlationId == "saga-001"
+        assert envelope.correlationId == "550e8400-e29b-41d4-a716-446655440001"
 
         # Verificar que se publicó una sola vez al exchange correcto
         mock_ch.basic_publish.assert_called_once()
         kwargs = mock_ch.basic_publish.call_args.kwargs
         assert kwargs["exchange"] == EXCHANGE_NAME
         assert kwargs["routing_key"] == "m1.video.uploaded"
+        assert kwargs["mandatory"] is True
+        mock_ch.confirm_delivery.assert_called_once_with()
 
         # El body publicado debe ser JSON válido que reconstruye el envelope
         body_json = kwargs["body"]
@@ -107,11 +115,12 @@ class TestPublishEvent:
         envelope = publish_event(
             routing_key="m3.publish.scheduled",
             payload={"contentId": "abc123", "scheduleAt": "2026-12-01T10:00:00Z"},
-            correlation_id="saga-002",
-            causation_id="evento-padre-001",
+            correlation_id="550e8400-e29b-41d4-a716-446655440002",
+            source="module-3",
+            causation_id="550e8400-e29b-41d4-a716-446655440003",
         )
 
-        assert envelope.causationId == "evento-padre-001"
+        assert envelope.causationId == "550e8400-e29b-41d4-a716-446655440003"
 
     @patch("event_bus.time.sleep")
     @patch("event_bus.pika.BlockingConnection")
@@ -139,7 +148,8 @@ class TestPublishEvent:
         envelope = publish_event(
             routing_key="m1.video.uploaded",
             payload={"contentId": "xyz"},
-            correlation_id="saga-003",
+            correlation_id="550e8400-e29b-41d4-a716-446655440004",
+            source="module-1",
         )
 
         assert isinstance(envelope, EventEnvelope)
@@ -161,7 +171,8 @@ class TestPublishEvent:
             publish_event(
                 routing_key="m1.video.uploaded",
                 payload={"contentId": "xyz"},
-                correlation_id="saga-004",
+                correlation_id="550e8400-e29b-41d4-a716-446655440005",
+                source="module-1",
             )
 
         # Se intentó MAX_RETRIES veces (una por cada intento de _connect_with_retry)
@@ -183,6 +194,7 @@ class TestPublishEvent:
                 routing_key="m1.video.uploaded",
                 payload={"contentId": "xyz"},
                 correlation_id="",  # valor vacío inválido
+                source="module-1",
             )
 
         # Verificar que NUNCA se intentó conectar al broker
@@ -231,6 +243,15 @@ class TestSubscribeEvents:
         bound_keys = [c.kwargs["routing_key"] for c in bind_calls]
         for rk in routing_keys:
             assert rk in bound_keys, f"La routing key '{rk}' no fue vinculada."
+        first_bind = next(
+            index for index, call_item in enumerate(mock_ch.method_calls)
+            if call_item[0] == "queue_bind"
+        )
+        first_exchange_declare = next(
+            index for index, call_item in enumerate(mock_ch.method_calls)
+            if call_item[0] == "exchange_declare"
+        )
+        assert first_exchange_declare < first_bind
 
     @patch("event_bus.pika.BlockingConnection")
     def test_callback_recibe_envelope_deserializado(self, mock_bc):
@@ -250,8 +271,12 @@ class TestSubscribeEvents:
 
         # Preparamos el evento fake que 'pika' entregará al consumidor
         evento_original = EventEnvelope(
+            id="550e8400-e29b-41d4-a716-446655440006",
             type="m1.video.uploaded",
-            correlationId="saga-999",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440007",
+            source="module-1",
             payload={"contentId": "vid_xyz"},
         )
         body_bytes = evento_original.serialize().encode("utf-8")
@@ -280,7 +305,7 @@ class TestSubscribeEvents:
         envelope = received_envelopes[0]
         assert isinstance(envelope, EventEnvelope)
         assert envelope.type == "m1.video.uploaded"
-        assert envelope.correlationId == "saga-999"
+        assert envelope.correlationId == "550e8400-e29b-41d4-a716-446655440007"
         assert envelope.payload["contentId"] == "vid_xyz"
 
     @patch("event_bus.pika.BlockingConnection")
@@ -334,13 +359,18 @@ class TestSubscribeEvents:
         route_failed_message(channel, "q.m4.experience", method, properties, b"event", RuntimeError("fallo"))
 
         assert channel.basic_publish.call_args.kwargs["exchange"] == RETRY_EXCHANGE
+        assert channel.basic_publish.call_args.kwargs["mandatory"] is True
+        channel.confirm_delivery.assert_called_once_with()
         assert channel.basic_publish.call_args.kwargs["properties"].expiration == "1000"
         channel.basic_ack.assert_called_once_with(delivery_tag=7)
 
     def test_tercer_fallo_termina_en_dlq(self):
         channel = MagicMock()
         method = MagicMock(delivery_tag=8)
-        properties = MagicMock(headers={"x-death": [{"queue": "q.m4.experience", "count": 2}]})
+        properties = MagicMock(headers={"x-death": [
+            {"queue": "q.m4.experience", "count": 1},
+            {"queue": "q.m4.experience.retry", "count": 1},
+        ]})
 
         exhausted = route_failed_message(
             channel, "q.m4.experience", method, properties, b"event", RuntimeError("fallo")
@@ -348,7 +378,87 @@ class TestSubscribeEvents:
 
         assert exhausted is True
         assert channel.basic_publish.call_args.kwargs["exchange"] == DLQ_EXCHANGE
+        assert channel.basic_publish.call_args.kwargs["mandatory"] is True
+        channel.confirm_delivery.assert_called_once_with()
         channel.basic_ack.assert_called_once_with(delivery_tag=8)
+
+    @patch("idempotency.init_idempotency_db")
+    @patch("idempotency.claim_event")
+    @patch("event_bus.pika.BlockingConnection")
+    def test_fallo_con_idempotencia_enruta_a_retry_preservando_properties_y_body(
+        self, mock_bc, mock_claim, mock_init_db
+    ):
+        """
+        Con idempotent=True (por defecto), un fallo del handler debe propagar
+        properties y body originales hacia route_failed_message (retry/DLQ) y
+        NO quedar perdido tras NACK sin requeue.
+        """
+        from contextlib import contextmanager
+
+        rolled_back = []
+
+        @contextmanager
+        def fake_claim(consumer_id, event_id):
+            try:
+                yield True
+            except Exception:
+                rolled_back.append((consumer_id, event_id))
+                raise
+
+        mock_claim.side_effect = fake_claim
+
+        mock_conn = MagicMock()
+        mock_ch = MagicMock()
+        mock_conn.channel.return_value = mock_ch
+        mock_bc.return_value = mock_conn
+
+        evento = EventEnvelope(
+            id="550e8400-e29b-41d4-a716-446655440012",
+            type="m1.video.uploaded",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440011",
+            source="module-1",
+            payload={"contentId": "vid_retry"},
+        )
+        body_bytes = evento.serialize().encode("utf-8")
+        props = MagicMock(headers={"x-death": [{"queue": "q.m4.experience", "count": 2}]})
+
+        def handler_que_falla(envelope: EventEnvelope) -> None:
+            raise RuntimeError("Error de negocio")
+
+        def fake_start_consuming():
+            callback = mock_ch.basic_consume.call_args.kwargs["on_message_callback"]
+            method_mock = MagicMock(routing_key="m1.video.uploaded", delivery_tag=15)
+            callback(mock_ch, method_mock, props, body_bytes)
+            raise KeyboardInterrupt
+
+        mock_ch.start_consuming.side_effect = fake_start_consuming
+
+        subscribe_events(
+            queue="q.m4.experience",
+            routing_keys=["m1.video.uploaded"],
+            on_event=handler_que_falla,
+            idempotent=True,
+        )
+
+        # Rollback ejecutado (no queda marcado como procesado)
+        assert rolled_back == [("q.m4.experience", evento.id)]
+        # Al venir con x-death count=2, llega a DLQ (confirmando que preservó properties)
+        mock_ch.basic_nack.assert_not_called()
+        mock_ch.basic_publish.assert_called_once()
+        assert mock_ch.basic_publish.call_args.kwargs["exchange"] == DLQ_EXCHANGE
+        assert mock_ch.basic_publish.call_args.kwargs["body"] == body_bytes
+        mock_ch.basic_ack.assert_called_once_with(delivery_tag=15)
+
+    def test_delivery_attempt_suma_muertes_de_cola_principal_y_retry(self):
+        properties = MagicMock(headers={"x-death": [
+            {"queue": "q.m4.experience", "count": 1},
+            {"queue": "q.m4.experience.retry", "count": 2},
+            {"queue": "q.otra.cola", "count": 9},
+        ]})
+
+        assert delivery_attempt(properties, "q.m4.experience") == 4
 
     @patch("event_bus.time.sleep")
     @patch("event_bus.pika.BlockingConnection")
