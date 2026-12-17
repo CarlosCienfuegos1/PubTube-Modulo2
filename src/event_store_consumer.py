@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 
 def callback(envelope: EventEnvelope) -> None:
+    # idempotent=False: la PK events.id + ON CONFLICT DO NOTHING ya garantiza
+    # idempotencia a nivel de Event Store. En modo directo, el SDK confirma el
+    # mensaje (basic_ack) recién después de que este callback retorna, es decir,
+    # después del COMMIT del INSERT o de detectar un duplicado ya persistido.
     insertado = insert_event(envelope, envelope.type)
 
     if insertado:

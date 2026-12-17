@@ -236,16 +236,25 @@ El Event Store persiste **todos** los eventos que circulan por `pubtube.events` 
 
 El consumidor (`src/event_store_consumer.py`) utiliza el bucle de reconexión del SDK y declara la topología al iniciar. Ante un fallo, el mensaje se mueve a retry o a DLQ según la política común descrita a continuación.
 
+### Confirmación (ACK), idempotencia y apagado del consumidor
+
+- `event_store_consumer.py` usa `subscribe_events(..., idempotent=False)` porque la idempotencia real la garantiza la PK `events.id` con `INSERT ... ON CONFLICT (id) DO NOTHING`. Si el mismo evento se reentrega, `insert_event` retorna `False` y no se duplica la fila.
+- En **modo directo** (`idempotent=False`), el SDK confirma el mensaje con `basic_ack` **solo después** de que el callback retorna sin excepción. Para el Event Store eso significa: después del `COMMIT` del `INSERT` o después de detectar un duplicado ya persistido. Con `prefetch_count=1`, no confirmar bloqueaba la cola y dejaba los siguientes mensajes en `ready`.
+- Si el callback lanza una excepción (por ejemplo, PostgreSQL temporalmente caído), el SDK publica la copia en `.retry` o `.dlq` según la política y recién entonces confirma el original. Si la publicación de la copia falla, reencola el original (`basic_nack(requeue=True)`) para no perderlo.
+- `subscribe_events(..., manual_ack=True)` existe para consumidores avanzados que quieran controlar ellos mismos ACK/NACK: desactiva el middleware de idempotencia y el SDK deja de confirmar/enrutar automáticamente. En ese modo el callback es responsable de todo. Con el valor por defecto (`manual_ack=False`) **no** se debe llamar `basic_ack` dentro del callback.
+- `subscribe_events(..., stop_event=evento)` permite detener el consumidor de forma ordenada desde otro hilo (útil en pruebas y apagado controlado): cancela el consumo, cierra canal/conexión y retorna.
+- Diagnóstico: si en RabbitMQ Management la cola `q.m2.event_store` muestra mensajes `unacked`, reinicia el consumidor; los mensajes volverán a entregarse y la PK evita duplicados. Si quedan mensajes en `.dlq`, se reprocesan con `dlq_inspector.py` una vez recuperada la base.
+
 ### DLQ, reintentos e inspección
 
 RabbitMQ declara un exchange de retry (`pubtube.events.retry`) y un exchange DLQ (`pubtube.events.dlq`). Cada cola principal tiene una cola `.retry` durable con TTL máximo de 30 segundos y una cola `.dlq` durable. Esta regla es agnóstica al lenguaje y al SDK, y debe replicarse igual en cualquier consumidor (incluido M1 en Node.js):
 
-1. Para una cola principal `Q`, calcula `deliveryAttempt = 1 + suma(x-death.count)` de **todas** las entradas de `x-death` cuyo `queue` sea `Q` o `Q.retry`. No se debe contar solo la entrada más reciente ni solo la cola principal.
-2. Si el intento es menor que `3`, publica la copia a `pubtube.events.retry` con routing key `Q`. La cola `Q.retry` la retiene según el TTL (la demora solicitada por mensaje crece exponencialmente desde 1 s y queda limitada por 30 s) y luego la devuelve a `Q` mediante el exchange por defecto.
+1. Para una cola principal `Q`, calcula `deliveryAttempt`: si el mensaje trae la cabecera `x-pubtube-delivery-attempt`, usa ese entero (1 = primera entrega); si no la trae (mensajes de otros productores o versiones previas), usa `1 + suma(x-death.count)` de **todas** las entradas de `x-death` cuyo `queue` sea `Q` o `Q.retry`. No se debe contar solo la entrada más reciente ni solo la cola principal. La cabecera propia es necesaria porque RabbitMQ 4 reinicia el conteo de `x-death` cuando la copia se republica desde el consumidor y vuelve a expirar desde `.retry`.
+2. Si el intento es menor que `3`, publica la copia a `pubtube.events.retry` con routing key `Q`, agregando/actualizando `x-pubtube-delivery-attempt = deliveryAttempt + 1`. La cola `Q.retry` la retiene según el TTL (la demora solicitada por mensaje crece exponencialmente desde 1 s y queda limitada por 30 s) y luego la devuelve a `Q` mediante el exchange por defecto.
 3. Si el intento es `3` o mayor, publica a `pubtube.events.dlq` con routing key `Q`.
 4. Publica de forma durable y obligatoria con publisher confirms. Solo después de que RabbitMQ confirme que la copia quedó enrutada se confirma (`ACK`) el mensaje original. Si la publicación no se confirma o no tiene destino, el original no se confirma.
 
-Esta cuenta incluye las muertes tanto en `Q` como en `Q.retry`, porque RabbitMQ puede registrar el retorno por TTL en la cola de retry; los contadores pueden estar en entradas distintas de `x-death`. Cada cola oficial (incluida `q.m4.notifications`) tiene su propia pareja `.retry`/`.dlq`; la misma regla se aplica a `q.m1.content`.
+Esta cuenta incluye las muertes tanto en `Q` como en `Q.retry` cuando se usa el respaldo por `x-death`; los contadores pueden estar en entradas distintas de `x-death`. Cada cola oficial (incluida `q.m4.notifications`) tiene su propia pareja `.retry`/`.dlq`; la misma regla se aplica a `q.m1.content`.
 
 Para registrar fallos críticos y revisar mensajes:
 ```bash
@@ -259,6 +268,45 @@ python src/dlq_inspector.py q.m4.experience --reprocess
 
 También pueden inspeccionarse y publicarse desde la pestaña **Queues** de RabbitMQ Management (`http://127.0.0.1:15672`). El inspector confirma el mensaje de la DLQ solo después de confirmar el replay; si el envelope es inválido, conserva el mensaje en la DLQ. Al cambiar una cola existente a esta topología, recrea el volumen de RabbitMQ (`docker compose down -v`) antes de levantarlo de nuevo, porque RabbitMQ no permite modificar argumentos de una cola ya creada.
 
+## Pruebas de integración y E2E
+
+Con RabbitMQ y PostgreSQL levantados (`docker compose up -d`):
+
+```bash
+# Unitarias del ACK en modo directo, manual_ack y stop_event
+python -m pytest tests/test_event_bus.py -v
+
+# Integración real del Event Store (se salta si no hay RabbitMQ/PostgreSQL)
+python -m pytest tests/test_event_store_integration.py -v
+
+# Suite completa
+python -m pytest tests/ -v
+```
+
+Pruebas opcionales:
+
+- **Caída real de PostgreSQL** (pausa/reanuda el servicio `postgres` de Docker Compose durante el test):
+  ```bash
+  RUN_POSTGRES_OUTAGE_TEST=1 python -m pytest tests/test_event_store_integration.py -k postgres_outage -v
+  ```
+- **E2E a través del Gateway de M4 con autorización JWT** (se salta si faltan las variables o si M4 aún no tiene autorización). Publica dos flujos de eventos y consulta cada traza por `GET {M4_GATEWAY_URL}/api/events/{correlationId}`:
+  ```bash
+  M4_GATEWAY_URL=http://127.0.0.1:8000 M4_JWT_TOKEN="<jwt>" \
+    python -m pytest tests/test_e2e_traceability_gateway.py -v
+  ```
+  El Gateway de M4 debe tener habilitada su política de propiedad de eventos y el JWT debe ser de un usuario (`kind: "user"` o `role: "user"`). Los flujos publican `payload.ownerId = sub` (claim del JWT) para que M4 autorice cada traza:
+  ```bash
+  # Variables del contenedor de M4 (no de M2)
+  GATEWAY_EVENT_OWNER_CONTRACT_ENABLED=true
+  GATEWAY_EVENT_OWNER_TRUSTED_SOURCES=module-1,module-3
+  ```
+  Con variables definidas, un 401/403 de M4 hace fallar el E2E (no se salta). El mismo flujo puede ejecutarse manualmente para la demo:
+  ```bash
+  M4_GATEWAY_URL=http://127.0.0.1:8000 M4_JWT_TOKEN="<jwt>" \
+    python scripts/e2e_trace_check.py --flows 2
+  ```
+  Si faltan `M4_GATEWAY_URL`/`M4_JWT_TOKEN`, el test E2E se salta con un mensaje explícito; la parte de M2 (persistencia, ACK y consulta directa por `/events/{correlationId}` y `/api/events/{correlationId}`) queda cubierta por las pruebas de integración.
+
 ## Estructura del Proyecto
 - `src/event_bus.py`: **SDK interno de pub/sub** con reconexión automática (US-B1b).
 - `src/envelope.py`: Modelo y validación del `EventEnvelope` versionado (US-B2a).
@@ -269,7 +317,8 @@ También pueden inspeccionarse y publicarse desde la pestaña **Queues** de Rabb
 - `rabbitmq/`: Definiciones de infraestructura (`definitions.json`, `rabbitmq.conf`, `entrypoint.sh`).
 - `schemas/`: JSON Schema oficial del `EventEnvelope`.
 - `docs/openapi.json`: contrato OpenAPI para los endpoints de Event Store.
-- `tests/`: Batería de pruebas unitarias y de integración.
+- `scripts/e2e_trace_check.py`: verificación E2E de flujos y trazas a través de M4.
+- `tests/`: Batería de pruebas unitarias, de integración, de contrato y E2E.
 - `ADR/`: Architecture Decision Records con el historial de decisiones técnicas tomadas.
 - `ROLES.md`: Definición del equipo Scrum encargado de este módulo.
 - `docker-compose.yml`: Definición de los servicios de contenedores requeridos.
