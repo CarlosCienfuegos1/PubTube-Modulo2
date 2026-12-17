@@ -20,17 +20,18 @@ def on_event(envelope: EventEnvelope, channel) -> None:
 
     Args:
         envelope: El evento ya deserializado y validado como EventEnvelope.
-        channel:  El canal pika activo. Úsalo para hacer ACK manual.
+        channel:  El canal pika activo.
+
+    Nota: con el modo por defecto (manual_ack=False) el SDK confirma el mensaje
+    automáticamente después de que este callback retorna sin excepción. No se
+    debe llamar a basic_ack aquí; si se necesita control manual del ACK/NACK,
+    usar subscribe_events(..., manual_ack=True).
     """
     print(f"\n[x] Evento recibido: type='{envelope.type}'")
     print(f"    id:            {envelope.id}")
     print(f"    correlationId: {envelope.correlationId}")
     print(f"    payload:       {envelope.payload}")
     print("    - Procesado exitosamente -")
-
-    # ACK manual: le confirma al broker que procesamos el mensaje con éxito.
-    # Si el proceso muere antes de llegar aquí, RabbitMQ reencola el mensaje.
-    channel.basic_ack(delivery_tag=channel.last_delivery_tag if hasattr(channel, 'last_delivery_tag') else 0)
 
 
 def _on_event_with_method(envelope: EventEnvelope, channel) -> None:
@@ -48,7 +49,9 @@ def main() -> None:
         queue="q.m4.experience",
         routing_keys=["m1.video.uploaded", "m3.publish.completed"],
         on_event=_on_event_with_method,
-        auto_ack=True,  # auto_ack=True para el demo; en producción usar False + ACK manual
+        # auto_ack=True (legado) desactiva la idempotencia; el SDK confirma el
+        # mensaje tras el retorno exitoso del callback.
+        auto_ack=True,
     )
 
 

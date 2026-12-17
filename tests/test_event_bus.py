@@ -14,6 +14,7 @@ Conceptos clave:
 - side_effect: cuando se asigna una excepción a side_effect, el Mock la lanza
   automáticamente al ser llamado, simulando un fallo.
 """
+import threading
 import time
 import pytest
 from unittest.mock import MagicMock, patch, call
@@ -497,3 +498,276 @@ class TestSubscribeEvents:
         assert mock_bc.call_count == 2
         # Se esperó antes de reconectar
         mock_sleep.assert_called()
+
+
+# ─── Tests del modo directo, manual_ack y stop_event ──────────────────────────
+
+class TestSubscribeEventsModoDirecto:
+    """Regresiones del ACK en modo directo (issue q.m2.event_store)."""
+
+    @staticmethod
+    def _envelope_bytes() -> bytes:
+        envelope = EventEnvelope(
+            id="550e8400-e29b-41d4-a716-446655440100",
+            type="m1.video.uploaded",
+            version=1,
+            timestamp="2026-01-01T00:00:00Z",
+            correlationId="550e8400-e29b-41d4-a716-446655440101",
+            source="module-1",
+            payload={"contentId": "vid_ack"},
+        )
+        return envelope.serialize().encode("utf-8")
+
+    def _run_direct_once(
+        self,
+        mock_bc,
+        handler,
+        *,
+        props=None,
+        auto_ack=False,
+        manual_ack=False,
+        stop_event=None,
+        body=None,
+    ):
+        mock_conn = MagicMock()
+        mock_ch = MagicMock()
+        mock_conn.channel.return_value = mock_ch
+        mock_bc.return_value = mock_conn
+
+        raw_body = body if body is not None else self._envelope_bytes()
+
+        def fake_start_consuming():
+            callback = mock_ch.basic_consume.call_args.kwargs["on_message_callback"]
+            method = MagicMock(routing_key="m1.video.uploaded", delivery_tag=41)
+            properties = props if props is not None else MagicMock(headers={})
+            callback(mock_ch, method, properties, raw_body)
+            raise KeyboardInterrupt
+
+        mock_ch.start_consuming.side_effect = fake_start_consuming
+
+        subscribe_events(
+            queue="q.m2.event_store",
+            routing_keys=["#"],
+            on_event=handler,
+            auto_ack=auto_ack,
+            idempotent=False,
+            manual_ack=manual_ack,
+            stop_event=stop_event,
+        )
+        return mock_ch
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_modo_directo_confirma_tras_callback_exitoso(self, mock_bc):
+        recibidos = []
+
+        def handler(envelope: EventEnvelope) -> None:
+            recibidos.append(envelope)
+
+        mock_ch = self._run_direct_once(mock_bc, handler)
+
+        assert len(recibidos) == 1
+        mock_ch.basic_ack.assert_called_once_with(delivery_tag=41)
+        mock_ch.basic_nack.assert_not_called()
+        mock_ch.basic_publish.assert_not_called()
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_modo_directo_confirma_cuando_callback_reporta_duplicado(self, mock_bc):
+        def handler_duplicado(envelope: EventEnvelope):
+            # insert_event devolvió False: el evento ya existe y no se reinserta.
+            return False
+
+        mock_ch = self._run_direct_once(mock_bc, handler_duplicado)
+
+        mock_ch.basic_ack.assert_called_once_with(delivery_tag=41)
+        mock_ch.basic_publish.assert_not_called()
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_modo_directo_fallo_callback_enruta_a_retry_y_confirma(self, mock_bc):
+        def handler_que_falla(envelope: EventEnvelope) -> None:
+            raise RuntimeError("PostgreSQL temporalmente no disponible")
+
+        mock_ch = self._run_direct_once(mock_bc, handler_que_falla)
+
+        mock_ch.basic_publish.assert_called_once()
+        assert mock_ch.basic_publish.call_args.kwargs["exchange"] == RETRY_EXCHANGE
+        assert mock_ch.basic_publish.call_args.kwargs["routing_key"] == "q.m2.event_store"
+        mock_ch.basic_ack.assert_called_once_with(delivery_tag=41)
+        mock_ch.basic_nack.assert_not_called()
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_modo_directo_tercer_fallo_va_a_dlq_y_confirma(self, mock_bc):
+        def handler_que_falla(envelope: EventEnvelope) -> None:
+            raise RuntimeError("PostgreSQL sigue caído")
+
+        props = MagicMock(
+            headers={
+                "x-death": [
+                    {"queue": "q.m2.event_store", "count": 1},
+                    {"queue": "q.m2.event_store.retry", "count": 1},
+                ]
+            }
+        )
+        mock_ch = self._run_direct_once(mock_bc, handler_que_falla, props=props)
+
+        mock_ch.basic_publish.assert_called_once()
+        assert mock_ch.basic_publish.call_args.kwargs["exchange"] == DLQ_EXCHANGE
+        mock_ch.basic_ack.assert_called_once_with(delivery_tag=41)
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_modo_directo_fallo_al_publicar_copia_reencola_sin_ack(self, mock_bc):
+        def handler_que_falla(envelope: EventEnvelope) -> None:
+            raise RuntimeError("PostgreSQL caído")
+
+        # Se fuerza el fallo dentro de _run_direct_once a través del canal.
+        mock_conn = MagicMock()
+        mock_ch = MagicMock()
+        mock_conn.channel.return_value = mock_ch
+        mock_bc.return_value = mock_conn
+        mock_ch.basic_publish.side_effect = RuntimeError("broker no confirmó la copia")
+
+        body = self._envelope_bytes()
+
+        def fake_start_consuming():
+            callback = mock_ch.basic_consume.call_args.kwargs["on_message_callback"]
+            method = MagicMock(routing_key="m1.video.uploaded", delivery_tag=42)
+            callback(mock_ch, method, MagicMock(headers={}), body)
+            raise KeyboardInterrupt
+
+        mock_ch.start_consuming.side_effect = fake_start_consuming
+
+        subscribe_events(
+            queue="q.m2.event_store",
+            routing_keys=["#"],
+            on_event=handler_que_falla,
+            idempotent=False,
+        )
+
+        mock_ch.basic_ack.assert_not_called()
+        mock_ch.basic_nack.assert_called_once_with(delivery_tag=42, requeue=True)
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_manual_ack_no_confirma_automaticamente(self, mock_bc):
+        acked = []
+
+        def handler_manual(envelope: EventEnvelope) -> None:
+            acked.append(envelope.id)
+
+        mock_ch = self._run_direct_once(mock_bc, handler_manual, manual_ack=True)
+
+        assert len(acked) == 1
+        mock_ch.basic_ack.assert_not_called()
+        mock_ch.basic_nack.assert_not_called()
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_auto_ack_confirma_una_sola_vez(self, mock_bc):
+        mock_ch = self._run_direct_once(
+            mock_bc,
+            lambda envelope: None,
+            auto_ack=True,
+        )
+
+        mock_ch.basic_ack.assert_called_once_with(delivery_tag=41)
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_stop_event_ya_activado_no_conecta(self, mock_bc):
+        stop_event = threading.Event()
+        stop_event.set()
+
+        subscribe_events(
+            queue="q.m2.event_store",
+            routing_keys=["#"],
+            on_event=lambda envelope: None,
+            idempotent=False,
+            stop_event=stop_event,
+        )
+
+        mock_bc.assert_not_called()
+
+    @patch("event_bus.pika.BlockingConnection")
+    def test_stop_event_detiene_la_escucha_y_cierra_recursos(self, mock_bc):
+        stop_event = threading.Event()
+        mock_conn = MagicMock()
+        mock_ch = MagicMock()
+        mock_conn.channel.return_value = mock_ch
+        mock_bc.return_value = mock_conn
+
+        # El watcher programa stop_consuming en el hilo del conexión; el mock lo
+        # ejecuta de inmediato para simular el comportamiento real de pika.
+        mock_conn.add_callback_threadsafe.side_effect = lambda cb: cb()
+
+        def fake_start_consuming():
+            stop_event.set()
+            deadline = time.time() + 2
+            while not mock_ch.stop_consuming.called and time.time() < deadline:
+                time.sleep(0.01)
+
+        mock_ch.start_consuming.side_effect = fake_start_consuming
+
+        subscribe_events(
+            queue="q.m2.event_store",
+            routing_keys=["#"],
+            on_event=lambda envelope: None,
+            idempotent=False,
+            stop_event=stop_event,
+        )
+
+        mock_ch.stop_consuming.assert_called_once_with()
+        mock_ch.close.assert_called_once_with()
+        mock_conn.close.assert_called_once_with()
+
+
+def test_delivery_attempt_prioriza_cabecera_propia_sobre_x_death():
+    from reliability import DELIVERY_ATTEMPT_HEADER
+
+    properties = MagicMock(
+        headers={
+            DELIVERY_ATTEMPT_HEADER: "3",
+            "x-death": [{"queue": "q.m4.experience", "count": 1}],
+        }
+    )
+
+    assert delivery_attempt(properties, "q.m4.experience") == 3
+
+
+def test_route_failed_message_incrementa_cabecera_de_intento_al_reintentar():
+    from reliability import DELIVERY_ATTEMPT_HEADER
+
+    channel = MagicMock()
+    method = MagicMock(delivery_tag=91)
+    properties = MagicMock(headers={"x-death": []})
+
+    route_failed_message(
+        channel,
+        "q.m4.experience",
+        method,
+        properties,
+        b"event",
+        RuntimeError("fallo temporal"),
+    )
+
+    published = channel.basic_publish.call_args.kwargs["properties"]
+    assert published.headers[DELIVERY_ATTEMPT_HEADER] == 2
+    assert channel.basic_publish.call_args.kwargs["exchange"] == RETRY_EXCHANGE
+
+
+def test_route_failed_message_usa_cabecera_propia_para_agotar_a_dlq():
+    from reliability import DELIVERY_ATTEMPT_HEADER
+
+    channel = MagicMock()
+    method = MagicMock(delivery_tag=92)
+    properties = MagicMock(
+        headers={DELIVERY_ATTEMPT_HEADER: 3, "x-death": []}
+    )
+
+    exhausted = route_failed_message(
+        channel,
+        "q.m4.experience",
+        method,
+        properties,
+        b"event",
+        RuntimeError("fallo persistente"),
+    )
+
+    assert exhausted is True
+    assert channel.basic_publish.call_args.kwargs["exchange"] == DLQ_EXCHANGE
+    channel.basic_ack.assert_called_once_with(delivery_tag=92)
