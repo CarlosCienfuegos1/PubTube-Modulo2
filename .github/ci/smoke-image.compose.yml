@@ -1,0 +1,63 @@
+services:
+  rabbitmq:
+    image: rabbitmq:4.0.9-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ci
+      RABBITMQ_DEFAULT_PASS: ci
+    healthcheck:
+      # An Erlang CLI probe can create a root-owned cookie before the broker starts.
+      test: [CMD, bash, -ec, ": </dev/tcp/127.0.0.1/5672"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  module2-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ci
+      POSTGRES_USER: ci
+      POSTGRES_PASSWORD: ci
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, ci, -d, ci]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  module2-api: &m2
+    image: "${M2_IMAGE_REF:?Set M2_IMAGE_REF to the image to test}"
+    platform: linux/${M2_ARCH:?Set M2_ARCH to amd64 or arm64}
+    pull_policy: never
+    environment:
+      PORT: "8002"
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: ci
+      RABBITMQ_PASS: ci
+      POSTGRES_HOST: module2-db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ci
+      POSTGRES_USER: ci
+      POSTGRES_PASSWORD: ci
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      module2-db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  module2-event-store:
+    <<: *m2
+    healthcheck:
+      test: [CMD, python, -c, "from event_store import get_events_by_correlation_id; get_events_by_correlation_id('00000000-0000-0000-0000-000000000000')"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    command: [sh, -c, "python src/setup_rabbitmq.py && exec python src/event_store_consumer.py"]
+
+networks:
+  default:
+    internal: true

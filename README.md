@@ -2,6 +2,8 @@
 
 Este repositorio contiene la implementación del **Módulo 2** para la plataforma PubTube, cuyo objetivo es actuar como el *backbone* de mensajería y orquestar el flujo de eventos entre todos los módulos del sistema (M1, M3 y M4).
 
+[Publicación de la imagen M2, verificación e integración con M4](docs/imagen-m2.md).
+
 ## Responsabilidades del Módulo
 - Proveer el broker de mensajería asincrónica garantizando el desacoplamiento.
 - Manejar entregas confiables (DLQ, reintentos).
