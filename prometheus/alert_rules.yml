@@ -1,0 +1,108 @@
+groups:
+  - name: pubtube_broker_availability
+    rules:
+      - alert: RabbitMQBrokerDown
+        expr: up{job="rabbitmq"} == 0
+        for: 15s
+        labels:
+          severity: critical
+          module: module-2
+          category: availability
+        annotations:
+          summary: "Broker RabbitMQ inaccesible para Prometheus"
+          description: "El endpoint de métricas del broker ({{ $labels.instance }}) lleva más de 15 segundos sin responder al scrape."
+
+      - alert: RabbitMQMemoryAlarmActive
+        expr: rabbitmq_alarms_memory_used_watermark{job="rabbitmq"} > 0
+        for: 30s
+        labels:
+          severity: critical
+          module: module-2
+          category: resources
+        annotations:
+          summary: "Alarma de memoria activa en RabbitMQ"
+          description: "RabbitMQ alcanzó el umbral de memoria (vm_memory_high_watermark) y está bloqueando publicadores."
+
+      - alert: RabbitMQDiskSpaceAlarmActive
+        expr: rabbitmq_alarms_free_disk_space_watermark{job="rabbitmq"} > 0
+        for: 30s
+        labels:
+          severity: critical
+          module: module-2
+          category: resources
+        annotations:
+          summary: "Alarma de espacio en disco activa en RabbitMQ"
+          description: "RabbitMQ cayó por debajo del límite de disco libre (disk_free_limit) y está bloqueando publicadores."
+
+  - name: pubtube_dlq_and_retries
+    rules:
+      - alert: PubTubeDLQMessagesDetected
+        expr: rabbitmq_queue_messages{job="rabbitmq", queue=~".*\\.dlq$"} > 0
+        for: 5s
+        labels:
+          severity: critical
+          module: module-2
+          category: dlq
+        annotations:
+          summary: "Mensajes detectados en DLQ ({{ $labels.queue }})"
+          description: "La cola Dead-Letter {{ $labels.queue }} contiene {{ $value }} mensaje(s) tras agotar los reintentos. Inspeccionar con 'python src/dlq_inspector.py'."
+
+      - alert: PubTubeRetryQueueAccumulation
+        expr: rabbitmq_queue_messages{job="rabbitmq", queue=~".*\\.retry$"} > 10
+        for: 30s
+        labels:
+          severity: warning
+          module: module-2
+          category: retry
+        annotations:
+          summary: "Acumulación elevada de reintentos en {{ $labels.queue }}"
+          description: "La cola de reintentos {{ $labels.queue }} retiene {{ $value }} mensajes en backoff, indicando fallos repetidos en el consumidor."
+
+  - name: pubtube_consumers_and_throughput
+    rules:
+      - alert: PubTubeSagaWorkerDisconnected
+        expr: rabbitmq_queue_consumers{job="rabbitmq", queue="q.m2.saga"} == 0
+        for: 15s
+        labels:
+          severity: critical
+          module: module-2
+          category: consumers
+        annotations:
+          summary: "Cola crítica q.m2.saga sin consumidores activos"
+          description: "El servicio saga-worker no está conectado a q.m2.saga. La orquestación de la Saga de publicación está detenida."
+
+      - alert: PubTubeQueueMessagesWithoutConsumer
+        expr: >
+          (rabbitmq_queue_messages_ready{job="rabbitmq", queue!~".*\\.(retry|dlq)$"} > 0)
+          and
+          (rabbitmq_queue_consumers{job="rabbitmq", queue!~".*\\.(retry|dlq)$"} == 0)
+        for: 30s
+        labels:
+          severity: warning
+          module: module-2
+          category: consumers
+        annotations:
+          summary: "Mensajes pendientes sin consumidor activo en {{ $labels.queue }}"
+          description: "La cola principal {{ $labels.queue }} acumula {{ $value }} mensaje(s) listos pero tiene 0 consumidores conectados."
+
+      - alert: PubTubeQueueHighBacklog
+        expr: rabbitmq_queue_messages_ready{job="rabbitmq", queue!~".*\\.(retry|dlq)$"} > 100
+        for: 1m
+        labels:
+          severity: warning
+          module: module-2
+          category: throughput
+        annotations:
+          summary: "Backlog elevado en cola {{ $labels.queue }}"
+          description: "La cola {{ $labels.queue }} supera los 100 mensajes listos en espera (actual: {{ $value }})."
+
+      - alert: PubTubeUnackedMessagesStuck
+        expr: rabbitmq_queue_messages_unacked{job="rabbitmq", queue!~".*\\.(retry|dlq)$"} > 20
+        for: 1m
+        labels:
+          severity: warning
+          module: module-2
+          category: latency
+        annotations:
+          summary: "Mensajes sin confirmar (unacked) retenidos en {{ $labels.queue }}"
+          description: "La cola {{ $labels.queue }} mantiene {{ $value }} mensajes entregados sin ACK por más de 1 minuto."

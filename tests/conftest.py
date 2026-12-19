@@ -18,8 +18,11 @@ load_dotenv(ROOT_PATH / ".env")
 # Defaults match docker-compose.yml; values from the shell or .env take precedence.
 for name, value in {
     "RABBITMQ_HOST": "127.0.0.1",
+    "RABBITMQ_METRICS_PORT": "15692",
     "RABBITMQ_USER": "admin",
     "RABBITMQ_PASS": "admin123",
+    "PROMETHEUS_HOST": "127.0.0.1",
+    "PROMETHEUS_PORT": "9090",
     "POSTGRES_HOST": "127.0.0.1",
     "POSTGRES_DB": "pubtube_events",
     "POSTGRES_USER": "pubtube",
