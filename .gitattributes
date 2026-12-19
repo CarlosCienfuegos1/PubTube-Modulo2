@@ -1,1 +1,4 @@
 *.sh text eol=lf
+rabbitmq/enabled_plugins text eol=lf
+rabbitmq/rabbitmq.conf text eol=lf
+prometheus/*.yml text eol=lf
