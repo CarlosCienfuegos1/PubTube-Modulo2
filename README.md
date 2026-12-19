@@ -35,20 +35,22 @@ Abre el archivo `.env` que se acaba de crear y reemplaza los valores de `RABBITM
 
 > **M1 ejecutándose en un contenedor separado:** si M1 está en Docker pero RabbitMQ y PostgreSQL se publican desde este proyecto hacia el host, configura sus hosts como `host.docker.internal` (puertos `5672` y `5432`). `localhost` dentro del contenedor apunta al propio contenedor. Si M1 comparte la red de este `docker compose`, utiliza los nombres de servicio `rabbitmq` y `postgres`.
 
-### 2. Levantar la Infraestructura (RabbitMQ + PostgreSQL)
+### 2. Levantar la Infraestructura (RabbitMQ + PostgreSQL + Saga Worker + Prometheus)
 Inicia los contenedores en segundo plano:
 ```bash
 docker compose up -d
 ```
-Esto levanta dos servicios:
-- **RabbitMQ**: interfaz de administración (Management UI) en `http://127.0.0.1:15672`, con el usuario y contraseña definidos en tu `.env`.
+Esto levanta los servicios del módulo:
+- **RabbitMQ**: interfaz de administración (Management UI) en `http://127.0.0.1:15672` y exporter nativo de métricas Prometheus en `http://127.0.0.1:15692/metrics`.
 - **PostgreSQL**: expuesto en `127.0.0.1:5432`, con la base de datos definida en `POSTGRES_DB`.
+- **Saga Worker**: consumidor y scheduler de timeouts de la cola `q.m2.saga`.
+- **Prometheus**: servidor de métricas y evaluación de alertas del broker en `http://127.0.0.1:9090` (`http://127.0.0.1:9090/alerts`).
 
-Verifica que ambos servicios estén saludables:
+Verifica que todos los servicios estén saludables:
 ```bash
 docker compose ps
 ```
-Ambas filas deben mostrar `healthy`, no solo `running`.
+Las filas deben mostrar `healthy`, no solo `running`.
 
 ### 3. Instalar Dependencias de Python
 Se recomienda crear un entorno virtual para no ensuciar el sistema:
@@ -270,6 +272,45 @@ python src/dlq_inspector.py q.m4.experience --reprocess
 
 También pueden inspeccionarse y publicarse desde la pestaña **Queues** de RabbitMQ Management (`http://127.0.0.1:15672`). El inspector confirma el mensaje de la DLQ solo después de confirmar el replay; si el envelope es inválido, conserva el mensaje en la DLQ. Al cambiar una cola existente a esta topología, recrea el volumen de RabbitMQ (`docker compose down -v`) antes de levantarlo de nuevo, porque RabbitMQ no permite modificar argumentos de una cola ya creada.
 
+## Observabilidad del Broker: Exporter Prometheus y Alertas (US-B8)
+
+El Módulo 2 expone métricas detalladas por cola mediante el plugin oficial `rabbitmq_prometheus` y evalúa reglas de alerta declarativas en Prometheus (ver [`ADR/0006-metricas-prometheus-alertas-broker.md`](ADR/0006-metricas-prometheus-alertas-broker.md)):
+
+- **Exporter de RabbitMQ**: `http://127.0.0.1:15692/metrics` (`prometheus.return_per_object_metrics = true`).
+- **UI y estado de alertas en Prometheus**: `http://127.0.0.1:9090/alerts` y `http://127.0.0.1:9090/targets`.
+- **Inspector CLI de métricas y alertas**:
+  ```bash
+  python src/broker_metrics.py
+  ```
+
+### Catálogo de Reglas de Alerta (`prometheus/alert_rules.yml`)
+
+| Alerta | Severidad | Condición PromQL (resumen) | Qué detecta |
+| :--- | :---: | :--- | :--- |
+| **`RabbitMQBrokerDown`** | `critical` | `up{job="rabbitmq"} == 0` (`15s`) | Caída o inaccesibilidad del broker RabbitMQ. |
+| **`RabbitMQMemoryAlarmActive`** | `critical` | `rabbitmq_alarms_memory_used_watermark > 0` (`30s`) | Umbral de RAM superado (publicadores bloqueados). |
+| **`RabbitMQDiskSpaceAlarmActive`** | `critical` | `rabbitmq_alarms_free_disk_space_watermark > 0` (`30s`) | Límite de disco libre alcanzado (publicadores bloqueados). |
+| **`PubTubeDLQMessagesDetected`** | `critical` | `rabbitmq_queue_messages{queue=~".*\\.dlq$"} > 0` (`5s`) | Eventos que agotaron sus 3 intentos y cayeron en alguna `.dlq`. |
+| **`PubTubeRetryQueueAccumulation`** | `warning` | `rabbitmq_queue_messages{queue=~".*\\.retry$"} > 10` (`30s`) | Acumulación de mensajes en colas de backoff exponencial. |
+| **`PubTubeSagaWorkerDisconnected`** | `critical` | `rabbitmq_queue_consumers{queue="q.m2.saga"} == 0` (`15s`) | Caída o desconexión del servicio `saga-worker`. |
+| **`PubTubeQueueMessagesWithoutConsumer`** | `warning` | `messages_ready > 0 and consumers == 0` (`30s`) | Eventos en espera en una cola principal cuyo consumidor cayó. |
+| **`PubTubeQueueHighBacklog`** | `warning` | `rabbitmq_queue_messages_ready > 100` (`1m`) | Cuello de botella en el procesamiento de una cola principal. |
+| **`PubTubeUnackedMessagesStuck`** | `warning` | `rabbitmq_queue_messages_unacked > 20` (`1m`) | Mensajes retenidos sin `ACK` por consumidores bloqueados. |
+
+### Cómo demostrar las alertas en vivo (Resiliencia)
+1. **Simular caída de consumidor crítico**:
+   ```bash
+   docker compose stop saga-worker
+   # Tras ~15-20 segundos, verificar alerta PubTubeSagaWorkerDisconnected en FIRING:
+   python src/broker_metrics.py
+   # Restaurar el consumidor:
+   docker compose start saga-worker
+   ```
+2. **Verificar suite de pruebas de métricas y alertas**:
+   ```bash
+   python -m pytest tests/test_broker_metrics.py -v
+   ```
+
 ## Pruebas de integración y E2E
 
 Con RabbitMQ y PostgreSQL levantados (`docker compose up -d`):
@@ -312,11 +353,13 @@ Pruebas opcionales:
 ## Estructura del Proyecto
 - `src/event_bus.py`: **SDK interno de pub/sub** con reconexión automática (US-B1b).
 - `src/envelope.py`: Modelo y validación del `EventEnvelope` versionado (US-B2a).
-- `src/config.py`: Carga de credenciales desde `.env`.
+- `src/broker_metrics.py`: Cliente e inspector CLI de métricas Prometheus y alertas del broker (US-B8).
+- `src/config.py`: Carga de credenciales y puertos desde `.env`.
 - `src/demo_publisher.py`: Ejemplo de publicación usando el SDK.
 - `src/demo_subscriber.py`: Ejemplo de suscripción usando el SDK.
 - `src/setup_rabbitmq.py`: Script declarativo de topología (Exchanges, Colas, Bindings).
-- `rabbitmq/`: Definiciones de infraestructura (`definitions.json`, `rabbitmq.conf`, `entrypoint.sh`).
+- `rabbitmq/`: Definiciones de infraestructura (`definitions.json`, `enabled_plugins`, `rabbitmq.conf`, `entrypoint.sh`).
+- `prometheus/`: Configuración de scraping (`prometheus.yml`) y reglas de alerta del broker (`alert_rules.yml`).
 - `schemas/`: JSON Schema oficial del `EventEnvelope`.
 - `docs/openapi.json`: contrato OpenAPI para los endpoints de Event Store.
 - `scripts/e2e_trace_check.py`: verificación E2E de flujos y trazas a través de M4.
