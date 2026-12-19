@@ -20,8 +20,12 @@ def _require(name: str) -> str:
 
 RABBITMQ_HOST: str = os.getenv("RABBITMQ_HOST", "localhost")
 RABBITMQ_PORT: int = int(os.getenv("RABBITMQ_PORT", "5672"))
+RABBITMQ_METRICS_PORT: int = int(os.getenv("RABBITMQ_METRICS_PORT", "15692"))
 RABBITMQ_USER: str = _require("RABBITMQ_USER")
 RABBITMQ_PASS: str = _require("RABBITMQ_PASS")
+
+PROMETHEUS_HOST: str = os.getenv("PROMETHEUS_HOST", "127.0.0.1")
+PROMETHEUS_PORT: int = int(os.getenv("PROMETHEUS_PORT", "9090"))
 
 POSTGRES_HOST: str = os.getenv("POSTGRES_HOST", "localhost")
 POSTGRES_PORT: int = int(os.getenv("POSTGRES_PORT", "5432"))
