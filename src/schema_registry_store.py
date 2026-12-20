@@ -6,28 +6,25 @@ Provee almacenamiento en PostgreSQL (producción / Docker Compose) y en memoria
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Any, Protocol
 
 import psycopg
+from dotenv import load_dotenv
 from jsonschema import Draft202012Validator, SchemaError
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from config import (
-    POSTGRES_DB,
-    POSTGRES_HOST,
-    POSTGRES_PASSWORD,
-    POSTGRES_PORT,
-    POSTGRES_USER,
-)
 from schema_compatibility import (
     DEFAULT_COMPATIBILITY_MODE,
     SchemaCompatibilityError,
     check_compatibility,
     parse_compatibility_mode,
 )
+
+load_dotenv()
 
 
 CREATE_TABLES_SQL = """
@@ -171,11 +168,11 @@ class PostgresSchemaRegistryStore:
 
     def get_connection(self) -> psycopg.Connection:
         return psycopg.connect(
-            host=POSTGRES_HOST,
-            port=POSTGRES_PORT,
-            dbname=POSTGRES_DB,
-            user=POSTGRES_USER,
-            password=POSTGRES_PASSWORD,
+            host=os.getenv("POSTGRES_HOST", "localhost"),
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            dbname=os.getenv("POSTGRES_DB", "pubtube_events"),
+            user=os.getenv("POSTGRES_USER", "pubtube"),
+            password=os.getenv("POSTGRES_PASSWORD", "pubtube"),
             connect_timeout=5,
         )
 
