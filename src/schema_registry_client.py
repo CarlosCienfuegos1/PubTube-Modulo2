@@ -25,6 +25,10 @@ class SchemaRegistryValidationError(ValueError):
     """El payload no cumple el esquema registrado o falta en modo estricto."""
 
 
+class SchemaCompatibilityClientError(SchemaRegistryError):
+    """El registro rechazó el esquema nuevo por incompatibilidad (HTTP 409)."""
+
+
 class SchemaRegistryClient:
     """Cliente síncrono basado en httpx para interactuar con el Schema Registry."""
 
@@ -65,9 +69,53 @@ class SchemaRegistryClient:
             f"/subjects/{subject}/versions",
             json={"schema": dict(schema)},
         )
+        if response.status_code == 409:
+            raise SchemaCompatibilityClientError(
+                f"Esquema incompatible para '{subject}': {response.text}"
+            )
         if response.status_code >= 400:
             raise SchemaRegistryError(
                 f"Error al registrar esquema '{subject}' "
+                f"({response.status_code}): {response.text}"
+            )
+        return response.json()
+
+    def get_compatibility(self, subject: str) -> dict[str, Any]:
+        response = self._request("GET", f"/config/{subject}")
+        if response.status_code >= 400:
+            raise SchemaRegistryError(
+                f"Error al obtener compatibilidad de '{subject}' "
+                f"({response.status_code}): {response.text}"
+            )
+        return response.json()
+
+    def set_compatibility(self, subject: str, mode: str) -> dict[str, Any]:
+        response = self._request(
+            "PUT",
+            f"/config/{subject}",
+            json={"compatibility": mode},
+        )
+        if response.status_code >= 400:
+            raise SchemaRegistryError(
+                f"Error al configurar compatibilidad de '{subject}' "
+                f"({response.status_code}): {response.text}"
+            )
+        return response.json()
+
+    def check_compatibility(
+        self,
+        subject: str,
+        schema: Mapping[str, Any],
+        version: int | str = "latest",
+    ) -> dict[str, Any]:
+        response = self._request(
+            "POST",
+            f"/subjects/{subject}/compatibility",
+            json={"schema": dict(schema), "version": version},
+        )
+        if response.status_code >= 400:
+            raise SchemaRegistryError(
+                f"Error al evaluar compatibilidad de '{subject}' "
                 f"({response.status_code}): {response.text}"
             )
         return response.json()
