@@ -29,9 +29,16 @@ import pika.exceptions
 from pydantic import ValidationError
 from jsonschema import ValidationError as JsonSchemaValidationError
 
-from config import RABBITMQ_HOST, RABBITMQ_PORT, RABBITMQ_USER, RABBITMQ_PASS
+from config import (
+    RABBITMQ_HOST,
+    RABBITMQ_PORT,
+    RABBITMQ_USER,
+    RABBITMQ_PASS,
+    SCHEMA_REGISTRY_ENABLED,
+)
 from envelope import EventEnvelope
 from contract_validation import validate_event_contract
+from schema_registry_client import SchemaRegistryClient
 from reliability import (
     DLQ_EXCHANGE,
     EXCHANGE_NAME as RELIABILITY_EXCHANGE_NAME,
@@ -130,12 +137,32 @@ def _connect_with_retry(max_retries: int = MAX_RETRIES) -> pika.BlockingConnecti
 
 # ─── API pública ──────────────────────────────────────────────────────────────
 
+def _validate_with_registry(
+    envelope: EventEnvelope,
+    schema_registry_client: Optional[SchemaRegistryClient] = None,
+) -> None:
+    """Valida el payload contra el Schema Registry si está habilitado."""
+    if schema_registry_client is None:
+        if not SCHEMA_REGISTRY_ENABLED:
+            return
+        client = SchemaRegistryClient()
+    else:
+        client = schema_registry_client
+
+    client.validate_payload(
+        subject=envelope.type,
+        payload=envelope.payload,
+        version=envelope.version,
+    )
+
+
 def publish_event(
     routing_key: str,
     payload: Dict[str, Any],
     correlation_id: str,
     source: str,
     causation_id: Optional[str] = None,
+    schema_registry_client: Optional[SchemaRegistryClient] = None,
 ) -> EventEnvelope:
     """
     Publica un evento al exchange 'pubtube.events'.
@@ -194,13 +221,19 @@ def publish_event(
         source=source,
         payload=payload,
     )
-    return publish_envelope(envelope, routing_key=routing_key, confirm_delivery=True)
+    return publish_envelope(
+        envelope,
+        routing_key=routing_key,
+        confirm_delivery=True,
+        schema_registry_client=schema_registry_client,
+    )
 
 
 def publish_envelope(
     envelope: EventEnvelope,
     routing_key: Optional[str] = None,
     confirm_delivery: bool = True,
+    schema_registry_client: Optional[SchemaRegistryClient] = None,
 ) -> EventEnvelope:
     """
     Publica un EventEnvelope ya existente al exchange 'pubtube.events'.
@@ -230,6 +263,7 @@ def publish_envelope(
         raise ValueError("La routing key no puede estar vacía.")
 
     validate_event_contract(envelope.model_dump(mode="json"))
+    _validate_with_registry(envelope, schema_registry_client)
     body = envelope.serialize()
 
     # _connect_with_retry ya maneja los reintentos de conexión con backoff.
@@ -278,6 +312,7 @@ def subscribe_events(
     idempotent: bool = True,
     manual_ack: bool = False,
     stop_event: Optional[threading.Event] = None,
+    schema_registry_client: Optional[SchemaRegistryClient] = None,
 ) -> None:
     """
     Suscribe a una o más routing keys y comienza a consumir eventos de forma
@@ -446,6 +481,7 @@ def subscribe_events(
                 try:
                     envelope = EventEnvelope.deserialize(body.decode("utf-8"))
                     validate_event_contract(envelope.model_dump(mode="json"))
+                    _validate_with_registry(envelope, schema_registry_client)
                 except (ValidationError, JsonSchemaValidationError, ValueError) as exc:
                     # Los mensajes inválidos siguen la misma política retry/DLQ.
                     logger.error(

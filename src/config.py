@@ -32,3 +32,15 @@ POSTGRES_PORT: int = int(os.getenv("POSTGRES_PORT", "5432"))
 POSTGRES_DB: str = _require("POSTGRES_DB")
 POSTGRES_USER: str = _require("POSTGRES_USER")
 POSTGRES_PASSWORD: str = _require("POSTGRES_PASSWORD")
+
+SCHEMA_REGISTRY_PORT: int = int(os.getenv("SCHEMA_REGISTRY_PORT", "8081"))
+SCHEMA_REGISTRY_URL: str = os.getenv(
+    "SCHEMA_REGISTRY_URL", f"http://127.0.0.1:{SCHEMA_REGISTRY_PORT}"
+).rstrip("/")
+SCHEMA_REGISTRY_ENABLED: bool = os.getenv(
+    "SCHEMA_REGISTRY_ENABLED", "false"
+).strip().lower() in ("1", "true", "yes")
+SCHEMA_REGISTRY_STRICT: bool = os.getenv(
+    "SCHEMA_REGISTRY_STRICT", "true"
+).strip().lower() in ("1", "true", "yes")
+SCHEMA_REGISTRY_TIMEOUT: float = float(os.getenv("SCHEMA_REGISTRY_TIMEOUT", "5.0"))
