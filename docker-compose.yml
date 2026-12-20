@@ -99,6 +99,36 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  schema-registry:
+    build:
+      context: .
+    container_name: pubtube-schema-registry
+    command: ["sh", "-c", "cd src && uvicorn schema_registry_api:app --host 0.0.0.0 --port 8081"]
+    ports:
+      - "127.0.0.1:${SCHEMA_REGISTRY_PORT:-8081}:8081"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-pubtube_events}
+      POSTGRES_USER: ${POSTGRES_USER:-pubtube}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pubtube}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
 volumes:
   rabbitmq_data:
   postgres_data:
