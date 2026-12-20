@@ -6,22 +6,25 @@ Provee almacenamiento en PostgreSQL (producción / Docker Compose) y en memoria
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Any, Protocol
 
 import psycopg
+from dotenv import load_dotenv
 from jsonschema import Draft202012Validator, SchemaError
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from config import (
-    POSTGRES_DB,
-    POSTGRES_HOST,
-    POSTGRES_PASSWORD,
-    POSTGRES_PORT,
-    POSTGRES_USER,
+from schema_compatibility import (
+    DEFAULT_COMPATIBILITY_MODE,
+    SchemaCompatibilityError,
+    check_compatibility,
+    parse_compatibility_mode,
 )
+
+load_dotenv()
 
 
 CREATE_TABLES_SQL = """
@@ -34,6 +37,12 @@ CREATE TABLE IF NOT EXISTS schema_registry_schemas (
 );
 CREATE INDEX IF NOT EXISTS idx_schema_registry_subject
     ON schema_registry_schemas (subject);
+
+CREATE TABLE IF NOT EXISTS schema_registry_config (
+    subject       TEXT PRIMARY KEY,
+    compatibility TEXT NOT NULL DEFAULT 'BACKWARD',
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 
@@ -63,6 +72,10 @@ class SchemaRegistryStore(Protocol):
 
     def list_versions(self, subject: str) -> list[int]: ...
 
+    def get_compatibility(self, subject: str) -> str: ...
+
+    def set_compatibility(self, subject: str, mode: str) -> dict[str, Any]: ...
+
 
 class InMemorySchemaRegistryStore:
     """Almacenamiento en memoria thread-safe para pruebas unitarias."""
@@ -70,9 +83,24 @@ class InMemorySchemaRegistryStore:
     def __init__(self) -> None:
         self._lock = Lock()
         self._schemas: dict[str, dict[int, dict[str, Any]]] = {}
+        self._configs: dict[str, str] = {}
 
     def init_db(self) -> None:
         return None
+
+    def get_compatibility(self, subject: str) -> str:
+        subject = subject.strip()
+        with self._lock:
+            return self._configs.get(subject, DEFAULT_COMPATIBILITY_MODE)
+
+    def set_compatibility(self, subject: str, mode: str) -> dict[str, Any]:
+        subject = subject.strip()
+        if not subject:
+            raise ValueError("El 'subject' no puede estar vacío.")
+        parsed = parse_compatibility_mode(mode)
+        with self._lock:
+            self._configs[subject] = parsed.value
+        return {"subject": subject, "compatibility": parsed.value}
 
     def register_schema(self, subject: str, schema: dict[str, Any]) -> dict[str, Any]:
         subject = subject.strip()
@@ -82,7 +110,19 @@ class InMemorySchemaRegistryStore:
 
         with self._lock:
             versions = self._schemas.setdefault(subject, {})
-            next_version = (max(versions.keys()) + 1) if versions else 1
+            if versions:
+                latest_version = max(versions.keys())
+                mode = self._configs.get(subject, DEFAULT_COMPATIBILITY_MODE)
+                result = check_compatibility(
+                    previous_schema=versions[latest_version]["schema"],
+                    new_schema=validated_schema,
+                    mode=mode,
+                )
+                if not result.is_compatible:
+                    raise SchemaCompatibilityError(result.mode, result.issues)
+                next_version = latest_version + 1
+            else:
+                next_version = 1
             record = {
                 "subject": subject,
                 "version": next_version,
@@ -128,11 +168,11 @@ class PostgresSchemaRegistryStore:
 
     def get_connection(self) -> psycopg.Connection:
         return psycopg.connect(
-            host=POSTGRES_HOST,
-            port=POSTGRES_PORT,
-            dbname=POSTGRES_DB,
-            user=POSTGRES_USER,
-            password=POSTGRES_PASSWORD,
+            host=os.getenv("POSTGRES_HOST", "localhost"),
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            dbname=os.getenv("POSTGRES_DB", "pubtube_events"),
+            user=os.getenv("POSTGRES_USER", "pubtube"),
+            password=os.getenv("POSTGRES_PASSWORD", "pubtube"),
             connect_timeout=5,
         )
 
@@ -141,6 +181,37 @@ class PostgresSchemaRegistryStore:
             with conn.cursor() as cur:
                 cur.execute(CREATE_TABLES_SQL)
             conn.commit()
+
+    def get_compatibility(self, subject: str) -> str:
+        subject = subject.strip()
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT compatibility FROM schema_registry_config WHERE subject = %s",
+                    (subject,),
+                )
+                row = cur.fetchone()
+                return str(row[0]) if row else DEFAULT_COMPATIBILITY_MODE
+
+    def set_compatibility(self, subject: str, mode: str) -> dict[str, Any]:
+        subject = subject.strip()
+        if not subject:
+            raise ValueError("El 'subject' no puede estar vacío.")
+        parsed = parse_compatibility_mode(mode)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO schema_registry_config (subject, compatibility, updated_at)
+                    VALUES (%s, %s, now())
+                    ON CONFLICT (subject) DO UPDATE
+                        SET compatibility = EXCLUDED.compatibility,
+                            updated_at = now()
+                    """,
+                    (subject, parsed.value),
+                )
+            conn.commit()
+        return {"subject": subject, "compatibility": parsed.value}
 
     def register_schema(self, subject: str, schema: dict[str, Any]) -> dict[str, Any]:
         subject = subject.strip()
@@ -151,12 +222,37 @@ class PostgresSchemaRegistryStore:
         with self.get_connection() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
-                    "SELECT COALESCE(MAX(version), 0) + 1 AS next_version "
-                    "FROM schema_registry_schemas WHERE subject = %s",
+                    """
+                    SELECT version, json_schema AS schema
+                    FROM schema_registry_schemas
+                    WHERE subject = %s
+                    ORDER BY version DESC
+                    LIMIT 1
+                    """,
                     (subject,),
                 )
-                row = cur.fetchone()
-                next_version = int(row["next_version"]) if row else 1
+                latest_row = cur.fetchone()
+                if latest_row is not None:
+                    cur.execute(
+                        "SELECT compatibility FROM schema_registry_config WHERE subject = %s",
+                        (subject,),
+                    )
+                    cfg_row = cur.fetchone()
+                    mode = (
+                        str(cfg_row["compatibility"])
+                        if cfg_row
+                        else DEFAULT_COMPATIBILITY_MODE
+                    )
+                    result = check_compatibility(
+                        previous_schema=latest_row["schema"],
+                        new_schema=validated_schema,
+                        mode=mode,
+                    )
+                    if not result.is_compatible:
+                        raise SchemaCompatibilityError(result.mode, result.issues)
+                    next_version = int(latest_row["version"]) + 1
+                else:
+                    next_version = 1
                 cur.execute(
                     """
                     INSERT INTO schema_registry_schemas (subject, version, json_schema)
