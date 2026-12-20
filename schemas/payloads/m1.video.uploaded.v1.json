@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pubtube.dev/schemas/payloads/m1.video.uploaded.v1.json",
+  "title": "Payload m1.video.uploaded v1",
+  "type": "object",
+  "required": ["contentId"],
+  "properties": {
+    "contentId": { "type": "string", "minLength": 1 },
+    "ownerId": { "type": "string", "minLength": 1 },
+    "checksum": { "type": "string" },
+    "storageUrl": { "type": "string" },
+    "sizeBytes": { "type": "integer", "minimum": 0 },
+    "uploadedAt": { "type": "string" },
+    "status": { "type": "string" },
+    "description": { "type": "string" }
+  },
+  "additionalProperties": true
+}

@@ -207,6 +207,27 @@ def _new_event(routing_key: str, correlation_id: str, content_id: str) -> EventE
     )
 
 
+def _new_m1_v2_event(
+    routing_key: str, correlation_id: str, owner_id: str
+) -> EventEnvelope:
+    """Envelope v2 de M1 con payload.ownerId (issue #2)."""
+    return EventEnvelope(
+        id=str(uuid.uuid4()),
+        type=routing_key,
+        version=2,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        correlationId=correlation_id,
+        causationId=None,
+        source="module-1",
+        payload={
+            "contentId": f"video-v2-{uuid.uuid4().hex[:8]}",
+            "ownerId": owner_id,
+            "checksum": "checksum-v2",
+            "storageUrl": "s3://videos/video.mp4",
+        },
+    )
+
+
 def _publish(envelope: EventEnvelope, routing_key: str) -> EventEnvelope:
     publish_envelope(envelope, routing_key=routing_key)
     return envelope
@@ -338,6 +359,42 @@ def test_reentrega_de_evento_persistido_no_duplica_filas(isolated_queue):
     assert len(get_events_by_correlation_id(corr_next)) == 1
     assert event_next.id in received
     assert (_queue_counts(queue) or (0, 0))[0] == 0
+
+
+def test_evento_v2_de_m1_persiste_version_y_owner_id(isolated_queue):
+    """Un envelope v2 de M1 se persiste con version=2 y conserva payload.ownerId."""
+    queue, routing_key, correlation_ids = isolated_queue
+    correlation_id = str(uuid.uuid4())
+    correlation_ids.append(correlation_id)
+    owner_id = "11111111-1111-4111-8111-111111111111"
+    event = _new_m1_v2_event("m1.video.uploaded", correlation_id, owner_id)
+
+    with running_consumer(queue, routing_key) as received:
+        _publish(event, routing_key)
+        wait_until(
+            lambda: len(get_events_by_correlation_id(correlation_id)) == 1,
+            message="evento v2 persistido",
+        )
+
+        # Reentrega exacta: mismo id de envelope y misma correlación.
+        _publish(event, routing_key)
+        wait_until(
+            lambda: received.count(event.id) == 2,
+            message="reentrega del evento v2 procesada",
+        )
+        wait_until(
+            lambda: len(get_events_by_correlation_id(correlation_id)) == 1,
+            message="sin filas duplicadas para el evento v2",
+        )
+
+    rows = get_events_by_correlation_id(correlation_id)
+    assert len(rows) == 1
+    assert rows[0]["version"] == 2
+    assert rows[0]["type"] == "m1.video.uploaded"
+    assert rows[0]["payload"]["ownerId"] == owner_id
+    # Ni la cola principal ni la DLQ retienen mensajes del evento válido.
+    assert (_queue_counts(queue) or (0, 0))[0] == 0
+    assert (_queue_counts(dlq_name(queue)) or (0, 0))[0] == 0
 
 
 def test_fallo_temporal_postgres_reintenta_y_recupera_sin_duplicar(
