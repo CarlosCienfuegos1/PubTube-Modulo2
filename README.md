@@ -209,8 +209,15 @@ El contrato JSON Schema del envelope v1 está en
 `publish_event` como el consumidor validan el envelope completo antes de publicar o
 entregar el evento al callback. `id`, `type`, `version`, `timestamp`,
 `correlationId`, `source` y `payload` son obligatorios; `id`, `correlationId` y
-`causationId` (si existe) deben tener formato UUID. La versión actualmente
-compatible es `1`.
+`causationId` (si existe) deben tener formato UUID.
+
+La validación del envelope se selecciona por **tipo y versión**:
+
+- `version: 1` usa el contrato genérico v1 para todos los tipos.
+- `m1.video.uploaded` y `m1.metadata.updated` aceptan además `version: 2`, con su
+  contrato específico en [`schemas/events/`](schemas/events), que exige
+  `payload.contentId` y `payload.ownerId` (string no vacío).
+- Cualquier otra combinación (tipo sin v2 o versión no soportada) se rechaza.
 
 Para ejecutar solo la suite de contratos localmente:
 
@@ -220,6 +227,54 @@ python -m pytest tests/test_contracts.py -v
 
 La misma suite se ejecuta automáticamente en GitHub Actions después de instalar
 `requirements.txt`.
+
+### Schema Registry centralizado y contratos de payload
+
+El registro centralizado (ver [`ADR/0007`](ADR/0007-schema-registry-centralizado.md) y
+[`ADR/0008`](ADR/0008-evolucion-compatibilidad-esquemas.md)) valida el `payload` de
+cada evento contra el esquema del subject y la versión que consulta el SDK
+(`envelope.version`). Con `SCHEMA_REGISTRY_ENABLED=true` y
+`SCHEMA_REGISTRY_STRICT=true`, todo subject que circule debe estar registrado o el
+evento se enruta a retry/DLQ. Siembra el catálogo completo con:
+
+```bash
+python src/schema_seed.py
+```
+
+El seed es idempotente y registra:
+
+- `m1.video.uploaded` y `m1.metadata.updated`: v1 (permisivo) y v2 (exige
+  `ownerId`), con política `FORWARD` (v2 añade un campo requerido).
+- El resto del catálogo (`m1.video.published`, `m3.publish.*`, `m2.publish.*`,
+  `m4.*`): un v1 permisivo para no rechazar eventos válidos en modo estricto.
+
+Los contratos de payload viven en [`schemas/payloads/`](schemas/payloads).
+
+### Recuperación de eventos v2 en la DLQ
+
+Si M1 publicó eventos `version: 2` antes de desplegar el soporte de M2, quedaron en
+la DLQ del Event Store tras agotar los 3 intentos. Para recuperarlos:
+
+1. Despliega M2 con el soporte v2 y asegura que el Event Store esté corriendo
+   (`python src/event_store_consumer.py`). Si usas el Schema Registry en estricto,
+   ejecuta antes `python src/schema_seed.py`.
+2. Reprocesa la DLQ del Event Store:
+   ```bash
+   python src/dlq_inspector.py q.m2.event_store --reprocess
+   ```
+   El inspector republica cada mensaje en `pubtube.events` con la routing key
+   original (`envelope.type`); el Event Store lo persiste y la PK `events.id`
+   garantiza idempotencia.
+3. Verifica la recuperación:
+   ```bash
+   curl http://127.0.0.1:8000/events/<correlationId>
+   ```
+   Los eventos deben aparecer con `version: 2` y `payload.ownerId` presentes.
+
+Las copias en `q.m4.experience.dlq` y `q.m3.publish.dlq` pertenecen a M4 y M3; el
+reproceso re-difunde a todos los bindings de `pubtube.events`, así que sus
+consumidores procesan el evento (la idempotencia evita duplicados) y las copias
+restantes pueden purgarse tras verificar.
 
 ## Event Store (Persistencia en PostgreSQL)
 
@@ -360,7 +415,10 @@ Pruebas opcionales:
 - `src/setup_rabbitmq.py`: Script declarativo de topología (Exchanges, Colas, Bindings).
 - `rabbitmq/`: Definiciones de infraestructura (`definitions.json`, `enabled_plugins`, `rabbitmq.conf`, `entrypoint.sh`).
 - `prometheus/`: Configuración de scraping (`prometheus.yml`) y reglas de alerta del broker (`alert_rules.yml`).
-- `schemas/`: JSON Schema oficial del `EventEnvelope`.
+- `schemas/`: JSON Schema oficial del `EventEnvelope` v1 y los contratos v2 por
+  tipo (`schemas/events/`), además de los contratos de payload del Schema Registry
+  (`schemas/payloads/`).
+- `src/schema_seed.py`: registro idempotente de los contratos de payload del catálogo en el Schema Registry.
 - `docs/openapi.json`: contrato OpenAPI para los endpoints de Event Store.
 - `scripts/e2e_trace_check.py`: verificación E2E de flujos y trazas a través de M4.
 - `tests/`: Batería de pruebas unitarias, de integración, de contrato y E2E.
