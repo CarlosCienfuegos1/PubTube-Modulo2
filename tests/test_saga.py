@@ -5,7 +5,7 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 
 from envelope import EventEnvelope
-from saga import SagaInstance, SagaState
+from saga import SagaInstance, SagaState, normalize_event_type
 from saga_store import SagaRepository
 
 CORRELATION_ID = "550e8400-e29b-41d4-a716-446655440000"
@@ -268,3 +268,65 @@ def test_saga_rejects_event_from_other_correlation():
             60,
             lambda *_: None,
         )
+
+
+def test_normalize_event_type_accepts_m3_short_type_with_matching_routing_key():
+    assert normalize_event_type("publish.scheduled", "m3.publish.scheduled") == "m3.publish.scheduled"
+    assert normalize_event_type("publish.completed", "m3.publish.completed") == "m3.publish.completed"
+    assert normalize_event_type("publish.failed", "m3.publish.failed") == "m3.publish.failed"
+    assert normalize_event_type("m3.publish.scheduled", "m3.publish.scheduled") == "m3.publish.scheduled"
+    assert normalize_event_type("m3.publish.scheduled") == "m3.publish.scheduled"
+    assert normalize_event_type("publish.scheduled") == "publish.scheduled"
+    assert normalize_event_type("publish.scheduled", "m3.publish.completed") == "publish.scheduled"
+    assert normalize_event_type("publish.scheduled", "other.publish.scheduled") == "publish.scheduled"
+
+
+def test_saga_accepts_unprefixed_m3_events_with_m3_routing_key():
+    scheduled = event("publish.scheduled", payload={"contentId": "video-m3"})
+    saga = SagaInstance.start(scheduled, timeout_seconds=60)
+    emitted = []
+    publication = {"youtubeVideoId": "yt-m3", "ownerId": "user-1"}
+
+    saga.handle_event(
+        event("publish.completed", payload=publication),
+        60,
+        lambda key, payload, causation: emitted.append((key, payload)),
+        routing_key="m3.publish.completed",
+    )
+    assert saga.state == SagaState.WAITING_NOTIFICATION
+    assert emitted[0][0] == "m2.notify.requested"
+    assert emitted[0][1]["publication"] == publication
+
+    notice_id = emitted[0][1]["notificationId"]
+    saga.handle_event(
+        event("m4.team.notified", payload={"notificationId": notice_id}),
+        60,
+        lambda key, payload, causation: emitted.append((key, payload)),
+        routing_key="m4.team.notified",
+    )
+    assert saga.state == SagaState.COMPLETED
+
+
+def test_saga_compensates_unprefixed_m3_publish_failed_with_m3_routing_key():
+    saga = SagaInstance.start(event("publish.scheduled"), 60, max_step_retries=0)
+    emitted = []
+    saga.handle_event(
+        event("publish.failed", payload={"reason": "quota"}),
+        60,
+        lambda key, payload, causation: emitted.append((key, payload)),
+        routing_key="m3.publish.failed",
+    )
+    assert saga.state == SagaState.FAILED
+    assert emitted[0][0] == "m2.publish.rollback"
+
+
+def test_saga_ignores_unprefixed_m3_event_without_matching_routing_key():
+    saga = SagaInstance.start(event("publish.scheduled"), 60, max_step_retries=0)
+    emitted = []
+    saga.handle_event(
+        event("publish.completed", payload={"youtubeVideoId": "yt-ignore"}),
+        60,
+        lambda key, payload, causation: emitted.append((key, payload)),
+    )
+    assert saga.state == SagaState.PUBLISHING
+    assert emitted == []
