@@ -29,12 +29,14 @@ def main() -> None:
 
     threading.Thread(target=timeout_loop, daemon=True).start()
 
-    def handle_event(envelope):
-        saga = orchestrator.handle(envelope)
+    def handle_event(envelope, _channel, method):
+        routing_key = getattr(method, "routing_key", None)
+        saga = orchestrator.handle(envelope, routing_key=routing_key)
         logger.info(
-            "Saga event processed: correlationId=%s type=%s state=%s notificationId=%s",
+            "Saga event processed: correlationId=%s type=%s routingKey=%s state=%s notificationId=%s",
             envelope.correlationId,
             envelope.type,
+            routing_key,
             saga.state.value,
             saga.pending_notification_id or envelope.payload.get("notificationId"),
         )

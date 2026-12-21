@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, Optional
 
 from envelope import EventEnvelope
 from event_bus import publish_event
-from saga import SagaInstance
+from saga import SagaInstance, normalize_event_type
 from saga_store import SagaRepository
 
 SAGA_QUEUE = "q.m2.saga"
@@ -44,10 +44,15 @@ class SagaOrchestrator:
             raise ValueError("max_step_retries no puede ser negativo.")
         self.publisher = publisher
 
-    def handle(self, event: EventEnvelope) -> SagaInstance:
+    def handle(
+        self,
+        event: EventEnvelope,
+        routing_key: Optional[str] = None,
+    ) -> SagaInstance:
         saga = self.repository.get(event.correlationId)
+        event_type = normalize_event_type(event.type, routing_key)
         if saga is None:
-            if event.type != "m3.publish.scheduled":
+            if event_type != "m3.publish.scheduled":
                 raise ValueError(
                     f"No existe una Saga para {event.type} y no es un disparador válido."
                 )
@@ -61,6 +66,7 @@ class SagaOrchestrator:
                 self.timeout_seconds,
                 self._emit,
                 self.max_step_retries,
+                routing_key=routing_key,
             )
         self.repository.save(saga)
         return saga

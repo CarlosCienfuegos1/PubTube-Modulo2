@@ -7,6 +7,8 @@ pruebas no requieren infraestructura externa y corren en cada push/PR.
 from datetime import datetime, timedelta, timezone
 import uuid
 
+import pytest
+
 from envelope import EventEnvelope
 from saga import SagaState
 from saga_orchestrator import SagaOrchestrator
@@ -102,3 +104,45 @@ def test_orchestrator_timeout_emits_rollback():
     assert orchestrator.expire_due() == 1
     assert saga.state == SagaState.FAILED
     assert published[-1]["routing_key"] == "m2.publish.rollback"
+
+
+def test_orchestrator_accepts_real_m3_short_event_types_with_routing_key():
+    published = []
+    orchestrator = SagaOrchestrator(
+        MemoryRepository(),
+        timeout_seconds=30,
+        publisher=lambda **kwargs: published.append(kwargs),
+    )
+    orchestrator.handle(
+        envelope("publish.scheduled"),
+        routing_key="m3.publish.scheduled",
+    )
+    orchestrator.handle(
+        envelope("publish.completed", payload={"youtubeVideoId": "yt-real"}),
+        routing_key="m3.publish.completed",
+    )
+    notification = published[-1]["payload"]
+    orchestrator.handle(
+        envelope(
+            "m4.team.notified",
+            payload={"notificationId": notification["notificationId"]},
+        ),
+        routing_key="m4.team.notified",
+    )
+
+    saga = orchestrator.repository.get("550e8400-e29b-41d4-a716-446655440010")
+    assert saga.state == SagaState.COMPLETED
+    assert [item["routing_key"] for item in published] == [
+        "m2.publish.execute",
+        "m2.notify.requested",
+    ]
+
+
+def test_orchestrator_rejects_short_publish_scheduled_without_m3_routing_key():
+    orchestrator = SagaOrchestrator(
+        MemoryRepository(),
+        timeout_seconds=30,
+        publisher=lambda **kwargs: None,
+    )
+    with pytest.raises(ValueError, match="disparador válido"):
+        orchestrator.handle(envelope("publish.scheduled"))
