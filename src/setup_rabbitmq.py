@@ -46,7 +46,11 @@ def setup():
             "m3.publish.completed",
             "m3.publish.failed"
         ]),
-        ("q.m4.notifications", ["m2.notify.requested"]),
+        ("q.m4.notifications", [
+            "m2.notify.requested",
+            "m3.publish.completed",
+            "m3.publish.failed",
+        ]),
         ("q.m2.event_store", ["#"]),
         ("q.m2.saga", [
             "m3.publish.scheduled",
