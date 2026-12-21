@@ -42,6 +42,8 @@ def test_definiciones_incluyen_topologia_de_notificaciones_y_saga():
     assert queues["q.m4.notifications.retry"]["arguments"]["x-message-ttl"] == 30000
     assert queues["q.m4.notifications.retry"]["arguments"]["x-dead-letter-exchange"] == ""
     assert ("pubtube.events", "m2.notify.requested", "q.m4.notifications") in bindings
+    assert ("pubtube.events", "m3.publish.completed", "q.m4.notifications") in bindings
+    assert ("pubtube.events", "m3.publish.failed", "q.m4.notifications") in bindings
     assert (
         "pubtube.events.retry",
         "q.m4.notifications",

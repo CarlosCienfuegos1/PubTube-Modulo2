@@ -36,3 +36,9 @@ Se acuerda el siguiente contrato de integración:
 - No habrá consulta masiva de historial: si M4 necesita reconstruir su timeline, deberá mantener su propia proyección o solicitar un ADR nuevo con un endpoint paginado.
 - La saga depende funcionalmente del consumidor de M4: mientras `q.m4.notifications` no tenga consumidor, toda saga termina en `FAILED` tras el timeout.
 - Quedan pendientes de M4 el catálogo de `channel`, la decisión sobre notificaciones de fallo (`publish.failed`) y el nombre del consumidor; `publishId` depende de que M3 lo agregue a `m3.publish.completed`.
+
+## Enmienda (2026-12-20) — Entrega directa de eventos de M3 a `q.m4.notifications`
+- **Cambio de topología:** además de `m2.notify.requested`, la cola `q.m4.notifications` queda enlazada directamente a `m3.publish.completed` y `m3.publish.failed` tanto en `rabbitmq/definitions.json` como en `src/setup_rabbitmq.py`.
+- **Motivo:** permitir que M4 notifique publicaciones completadas o fallidas incluso cuando `module2-saga-worker` no está activo en producción (en `docker-compose.prod.yml` se mantiene bajo `profiles: [saga]`).
+- **Sin duplicados:** para publicaciones completadas, M4 y la saga de M2 calculan el mismo `notificationId` determinista (`UUIDv5` de `correlationId:contentId:publish.completed`), por lo que recibir ambos eventos no genera avisos duplicados.
+- **Convención de `type` de M3:** en la integración real, M3 publica `type: "publish.*"` con routing key `m3.publish.*` (documentado en `DPMod3-2026-dev/app/infra/events/routing.py`). La saga de M2 normaliza dichos eventos según su routing key (rama independiente `fix/saga-normalize-m3-events`).
