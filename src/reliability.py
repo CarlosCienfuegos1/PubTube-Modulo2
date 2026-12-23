@@ -12,6 +12,11 @@ MAX_DELIVERY_ATTEMPTS = 3
 RETRY_INITIAL_BACKOFF_MS = 1000
 RETRY_BACKOFF_FACTOR = 2
 RETRY_MAX_BACKOFF_MS = 30000
+# Cabecera AMQP propia para conservar el intento entre publicaciones manuales.
+# RabbitMQ 4 reinicia/descarta el contador de x-death cuando el mensaje se
+# republica y vuelve a expirar desde la cola de retry, por lo que x-death por
+# si solo no permite agotar los reintentos.
+DELIVERY_ATTEMPT_HEADER = "x-pubtube-delivery-attempt"
 
 logger = logging.getLogger(__name__)
 
@@ -25,8 +30,20 @@ def dlq_name(queue: str) -> str:
 
 
 def delivery_attempt(properties: Any, queue: str) -> int:
-    """Devuelve el número de entrega actual usando el header AMQP x-death."""
+    """Devuelve el número de entrega actual (1 = primera entrega).
+
+    Prioriza la cabecera propia que escribe ``route_failed_message`` al
+    republicar en retry. Si no existe (mensaje de otro productor/SDK), cae al
+    cálculo histórico usando el header AMQP ``x-death``.
+    """
     headers = getattr(properties, "headers", None) or {}
+    explicit = headers.get(DELIVERY_ATTEMPT_HEADER)
+    if explicit is not None:
+        try:
+            return max(int(explicit), 1)
+        except (TypeError, ValueError):
+            pass
+
     deaths = headers.get("x-death", [])
     retry_queue = retry_queue_name(queue)
     retries = sum(
@@ -64,6 +81,7 @@ def route_failed_message(channel: Any, queue: str, method: Any, properties: Any,
     redeliverar el mensaje al cerrarse la conexión.
     """
     attempt = delivery_attempt(properties, queue)
+    headers = dict(getattr(properties, "headers", None) or {})
     if attempt >= MAX_DELIVERY_ATTEMPTS:
         destination = DLQ_EXCHANGE
         routing_key = queue
@@ -74,6 +92,7 @@ def route_failed_message(channel: Any, queue: str, method: Any, properties: Any,
         destination = RETRY_EXCHANGE
         routing_key = queue
         expiration = str(retry_delay_ms(attempt))
+        headers[DELIVERY_ATTEMPT_HEADER] = attempt + 1
         exhausted = False
         logger.warning("Reintentando mensaje %d/%d en %sms (cola=%s): %s", attempt, MAX_DELIVERY_ATTEMPTS, expiration, queue, error)
 
@@ -82,7 +101,7 @@ def route_failed_message(channel: Any, queue: str, method: Any, properties: Any,
         exchange=destination,
         routing_key=routing_key,
         body=body,
-        properties=_copy_properties(properties, expiration=expiration),
+        properties=_copy_properties(properties, headers=headers, expiration=expiration),
         mandatory=True,
     )
     channel.basic_ack(delivery_tag=method.delivery_tag)

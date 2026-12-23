@@ -17,6 +17,7 @@ reintentar, evitando saturar la red con reintentos agresivos.
 """
 
 import inspect
+import threading
 import time
 import logging
 import uuid
@@ -28,9 +29,16 @@ import pika.exceptions
 from pydantic import ValidationError
 from jsonschema import ValidationError as JsonSchemaValidationError
 
-from config import RABBITMQ_HOST, RABBITMQ_PORT, RABBITMQ_USER, RABBITMQ_PASS
+from config import (
+    RABBITMQ_HOST,
+    RABBITMQ_PORT,
+    RABBITMQ_USER,
+    RABBITMQ_PASS,
+    SCHEMA_REGISTRY_ENABLED,
+)
 from envelope import EventEnvelope
 from contract_validation import validate_event_contract
+from schema_registry_client import SchemaRegistryClient
 from reliability import (
     DLQ_EXCHANGE,
     EXCHANGE_NAME as RELIABILITY_EXCHANGE_NAME,
@@ -129,12 +137,32 @@ def _connect_with_retry(max_retries: int = MAX_RETRIES) -> pika.BlockingConnecti
 
 # ─── API pública ──────────────────────────────────────────────────────────────
 
+def _validate_with_registry(
+    envelope: EventEnvelope,
+    schema_registry_client: Optional[SchemaRegistryClient] = None,
+) -> None:
+    """Valida el payload contra el Schema Registry si está habilitado."""
+    if schema_registry_client is None:
+        if not SCHEMA_REGISTRY_ENABLED:
+            return
+        client = SchemaRegistryClient()
+    else:
+        client = schema_registry_client
+
+    client.validate_payload(
+        subject=envelope.type,
+        payload=envelope.payload,
+        version=envelope.version,
+    )
+
+
 def publish_event(
     routing_key: str,
     payload: Dict[str, Any],
     correlation_id: str,
     source: str,
     causation_id: Optional[str] = None,
+    schema_registry_client: Optional[SchemaRegistryClient] = None,
 ) -> EventEnvelope:
     """
     Publica un evento al exchange 'pubtube.events'.
@@ -193,13 +221,19 @@ def publish_event(
         source=source,
         payload=payload,
     )
-    return publish_envelope(envelope, routing_key=routing_key, confirm_delivery=True)
+    return publish_envelope(
+        envelope,
+        routing_key=routing_key,
+        confirm_delivery=True,
+        schema_registry_client=schema_registry_client,
+    )
 
 
 def publish_envelope(
     envelope: EventEnvelope,
     routing_key: Optional[str] = None,
     confirm_delivery: bool = True,
+    schema_registry_client: Optional[SchemaRegistryClient] = None,
 ) -> EventEnvelope:
     """
     Publica un EventEnvelope ya existente al exchange 'pubtube.events'.
@@ -229,6 +263,7 @@ def publish_envelope(
         raise ValueError("La routing key no puede estar vacía.")
 
     validate_event_contract(envelope.model_dump(mode="json"))
+    _validate_with_registry(envelope, schema_registry_client)
     body = envelope.serialize()
 
     # _connect_with_retry ya maneja los reintentos de conexión con backoff.
@@ -275,6 +310,9 @@ def subscribe_events(
     on_event: Callable[..., None],
     auto_ack: bool = False,
     idempotent: bool = True,
+    manual_ack: bool = False,
+    stop_event: Optional[threading.Event] = None,
+    schema_registry_client: Optional[SchemaRegistryClient] = None,
 ) -> None:
     """
     Suscribe a una o más routing keys y comienza a consumir eventos de forma
@@ -298,20 +336,36 @@ def subscribe_events(
                       Firma simple (recomendada — Opción 2: el SDK gestiona todo):
                           on_event(envelope: EventEnvelope) -> None
 
-                      Firma extendida (para control manual):
+                      Firma extendida (recibe el canal pika para casos avanzados):
                           on_event(envelope, channel) -> None
                           on_event(envelope, channel, method) -> None
 
-        auto_ack:     Si True, RabbitMQ marca el mensaje como procesado apenas lo
-                      entrega (desactiva el middleware de idempotencia).
+                      Con el valor por defecto ``manual_ack=False`` el SDK confirma
+                      el mensaje después de que el callback retorna sin excepción.
+                      No hagas ACK manual dentro del callback en ese modo.
+
+        auto_ack:     Flag legado. Si True, desactiva el middleware de idempotencia
+                      (el SDK siempre consume con ACK manual interno). En modo
+                      directo el SDK confirma tras el éxito del callback.
         idempotent:   Si True (por defecto), el SDK envuelve automáticamente
                       `on_event` con el middleware de idempotencia (Opción 2):
                       consulta `processed_events`, filtra duplicados y gestiona
                       el ACK/NACK. Requiere PostgreSQL disponible.
-                      Si False, el callback gestiona su propio flujo o usa auto_ack.
+                      Si False, se usa el modo directo: el callback procesa el
+                      evento y el SDK confirma tras su retorno exitoso
+                      (o enruta el fallo a retry/DLQ si lanza una excepción).
+        manual_ack:   Si True, el callback asume el control total del ACK/NACK.
+                      Desactiva el middleware de idempotencia y el SDK no confirma
+                      ni reencola automáticamente; las excepciones del callback se
+                      propagan para que el broker reencole el mensaje.
+        stop_event:   Evento opcional (``threading.Event``) para detener el
+                      consumidor de forma ordenada desde otro hilo: al activarse
+                      se cancela el consumo, se cierra el canal/conexión y la
+                      función retorna.
 
     Raises:
-        Exception: propaga cualquier excepción no recuperable del callback.
+        Exception: propaga cualquier excepción no recuperable del callback
+                   (incluidas las excepciones en modo ``manual_ack=True``).
 
     Ejemplo de uso básico (Opción 2 — idempotencia automática recomendada):
         from event_bus import subscribe_events
@@ -337,7 +391,7 @@ def subscribe_events(
 
     # ── Aplicar el middleware de idempotencia si está habilitado ──────────────
     _middleware_callback: Optional[Callable[..., None]] = None
-    if idempotent and not auto_ack:
+    if idempotent and not auto_ack and not manual_ack:
         from idempotency import make_idempotent_middleware
         try:
             from idempotency import init_idempotency_db
@@ -350,6 +404,9 @@ def subscribe_events(
         _middleware_callback = make_idempotent_middleware(queue, on_event)
 
     while True:
+        if stop_event is not None and stop_event.is_set():
+            logger.info("Suscriptor detenido antes de conectar (stop_event activado).")
+            break
         try:
             conn = _connect_with_retry()
             channel = conn.channel()
@@ -424,6 +481,7 @@ def subscribe_events(
                 try:
                     envelope = EventEnvelope.deserialize(body.decode("utf-8"))
                     validate_event_contract(envelope.model_dump(mode="json"))
+                    _validate_with_registry(envelope, schema_registry_client)
                 except (ValidationError, JsonSchemaValidationError, ValueError) as exc:
                     # Los mensajes inválidos siguen la misma política retry/DLQ.
                     logger.error(
@@ -450,7 +508,7 @@ def subscribe_events(
                     # persistencia transaccional tras éxito, ACK y reintentos/DLQ (US-B3).
                     _middleware_callback(envelope, ch, method, properties, body)
                 else:
-                    # Modo directo (auto_ack=True o idempotent=False)
+                    # Modo directo (auto_ack=True, idempotent=False o manual_ack=True)
                     try:
                         if _n_params == 1:
                             on_event(envelope)
@@ -459,11 +517,35 @@ def subscribe_events(
                         else:
                             on_event(envelope, ch, method)
                     except Exception as exc:
+                        if manual_ack:
+                            # El callback es dueño del ACK/NACK: propagamos para que
+                            # el broker reencole el mensaje al cerrarse el canal.
+                            raise
                         # US-B3: Si falla en modo directo, enruta a la cola de reintentos o DLQ
-                        route_failed_message(ch, queue, method, properties, body, exc)
+                        try:
+                            route_failed_message(ch, queue, method, properties, body, exc)
+                        except Exception:
+                            logger.exception(
+                                "No se pudo enrutar el mensaje fallido a retry/DLQ; "
+                                "se reencola el original (cola=%s).",
+                                queue,
+                            )
+                            try:
+                                ch.basic_nack(
+                                    delivery_tag=method.delivery_tag,
+                                    requeue=True,
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "No se pudo reencolar el mensaje original (cola=%s).",
+                                    queue,
+                                )
                         return
 
-                    if auto_ack:
+                    if not manual_ack:
+                        # El callback retornó sin excepción: su efecto ya quedó
+                        # confirmado (p. ej. INSERT + COMMIT en PostgreSQL, o
+                        # detección de duplicado). Recién ahora se confirma en el broker.
                         ch.basic_ack(delivery_tag=method.delivery_tag)
 
             channel.basic_consume(
@@ -472,11 +554,47 @@ def subscribe_events(
                 auto_ack=False,  # siempre False internamente; el ACK lo controla _on_message
             )
 
+            if stop_event is not None:
+                def _stop_watcher(
+                    connection=conn,
+                    active_channel=channel,
+                    event=stop_event,
+                ) -> None:
+                    event.wait()
+                    try:
+                        connection.add_callback_threadsafe(
+                            active_channel.stop_consuming
+                        )
+                    except Exception:
+                        logger.debug(
+                            "No se pudo solicitar stop_consuming (conexión ya cerrada)."
+                        )
+
+                threading.Thread(
+                    target=_stop_watcher,
+                    name=f"stop-watcher-{queue}",
+                    daemon=True,
+                ).start()
+
             logger.info(
                 "Suscriptor iniciado. Escuchando en cola '%s'. Presiona Ctrl+C para salir.",
                 queue,
             )
             channel.start_consuming()
+
+            if stop_event is not None and stop_event.is_set():
+                try:
+                    if getattr(channel, "is_open", False):
+                        channel.close()
+                except Exception:
+                    logger.debug("No se pudo cerrar el canal al detener el suscriptor.")
+                try:
+                    if getattr(conn, "is_open", False):
+                        conn.close()
+                except Exception:
+                    logger.debug("No se pudo cerrar la conexión al detener el suscriptor.")
+                logger.info("Suscriptor detenido de forma ordenada (stop_event).")
+                break
 
         except KeyboardInterrupt:
             logger.info("Suscriptor detenido por el usuario (Ctrl+C).")

@@ -55,7 +55,8 @@ def test_evento_valido_cumple_el_contrato():
         lambda event: event.pop("correlationId"),
         lambda event: event.pop("source"),
         lambda event: event.update(timestamp="not-a-timestamp"),
-        lambda event: event.update(version=2),
+        # v2 solo se admite para los dos eventos de M1; otros tipos siguen en v1.
+        lambda event: event.update(type="m3.publish.scheduled", version=2),
         lambda event: event.update(id="not-a-uuid"),
     ],
 )

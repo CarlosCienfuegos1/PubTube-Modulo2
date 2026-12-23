@@ -232,6 +232,22 @@
         {
             "source": "pubtube.events",
             "vhost": "/",
+            "destination": "q.m4.notifications",
+            "destination_type": "queue",
+            "routing_key": "m3.publish.completed",
+            "arguments": {}
+        },
+        {
+            "source": "pubtube.events",
+            "vhost": "/",
+            "destination": "q.m4.notifications",
+            "destination_type": "queue",
+            "routing_key": "m3.publish.failed",
+            "arguments": {}
+        },
+        {
+            "source": "pubtube.events",
+            "vhost": "/",
             "destination": "q.m3.publish",
             "destination_type": "queue",
             "routing_key": "m1.metadata.updated",

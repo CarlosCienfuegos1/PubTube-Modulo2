@@ -10,6 +10,20 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from envelope import EventEnvelope
 
+_M3_EVENT_ALIASES: Dict[str, str] = {
+    "publish.scheduled": "m3.publish.scheduled",
+    "publish.completed": "m3.publish.completed",
+    "publish.failed": "m3.publish.failed",
+}
+
+
+def normalize_event_type(event_type: str, routing_key: Optional[str] = None) -> str:
+    """Normaliza eventos de M3 (`publish.*`) cuando viajan con routing key `m3.publish.*`."""
+    expected = _M3_EVENT_ALIASES.get(event_type)
+    if expected is not None and routing_key == expected:
+        return expected
+    return event_type
+
 
 class SagaState(str, Enum):
     SCHEDULED = "SCHEDULED"
@@ -66,12 +80,14 @@ class SagaInstance:
         timeout_seconds: float,
         emit: Callable[[str, Dict[str, Any], EventEnvelope], None],
         max_step_retries: Optional[int] = None,
+        routing_key: Optional[str] = None,
     ) -> None:
         retries = self.max_step_retries if max_step_retries is None else max_step_retries
         self._ensure_correlation(event)
         if self.state in (SagaState.COMPLETED, SagaState.FAILED):
             return
-        if event.type == "m3.publish.completed":
+        event_type = normalize_event_type(event.type, routing_key)
+        if event_type == "m3.publish.completed":
             if self.state != SagaState.PUBLISHING:
                 return
             self.publication_payload = dict(event.payload)
@@ -84,13 +100,13 @@ class SagaInstance:
                 self._notification_payload(attempt=1),
                 event,
             )
-        elif event.type == "m3.publish.failed":
+        elif event_type == "m3.publish.failed":
             if not self._retry_step(
                 "PUBLISHING", timeout_seconds, retries, emit, event,
                 "m2.publish.execute",
             ):
                 self._compensate("publication failed", event, emit)
-        elif event.type == "m4.notify.failed":
+        elif event_type == "m4.notify.failed":
             if self.state == SagaState.WAITING_NOTIFICATION:
                 if event.payload.get("notificationId") != self.pending_notification_id:
                     return
@@ -99,7 +115,7 @@ class SagaInstance:
                     emit, event, "m2.notify.requested",
                 ):
                     self._compensate("notification failed", event, emit)
-        elif event.type == "m4.team.notified":
+        elif event_type == "m4.team.notified":
             if self.state != SagaState.WAITING_NOTIFICATION:
                 return
             if event.payload.get("notificationId") != self.pending_notification_id:
